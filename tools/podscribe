@@ -1,0 +1,308 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = [
+#     "typer>=0.12",
+#     "rich>=13",
+#     "loguru>=0.7",
+#     "httpx>=0.27",
+#     "feedparser>=6",
+#     "rapidfuzz>=3",
+#     "yt-dlp>=2025.1.1",
+#     "python-slugify>=8",
+# ]
+# ///
+"""Podcast URL -> audio file -> MacWhisper transcript -> Markdown.
+
+Accepts Spotify episode links (resolved to the show's public RSS feed),
+Apple Podcasts, YouTube, and anything else yt-dlp understands, including
+direct audio links. Fails loudly when a link can't be resolved.
+"""
+
+import html
+import json
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlparse
+
+import feedparser
+import httpx
+import typer
+import yt_dlp
+from loguru import logger
+from rapidfuzz import fuzz
+from rich.console import Console
+from slugify import slugify
+
+console = Console()
+app = typer.Typer(add_completion=False)
+
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+DEFAULT_MODEL = "parakeet-pro:nvidia_parakeet-v3"  # full-size Parakeet v3 (most accurate local model)
+AUDIO_EXTS_MW_READS = {".mp3", ".m4a", ".wav", ".aac", ".flac", ".aiff", ".mp4", ".mov"}
+TITLE_MATCH_MIN = 92
+PARAGRAPH_MAX_MS = 120_000
+
+
+class ResolveError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Episode:
+    title: str
+    show: str
+    published: str
+    source_url: str
+    audio_url: str  # what yt-dlp downloads (direct enclosure or the page itself)
+
+
+# ---------- resolution ----------
+
+def http() -> httpx.Client:
+    return httpx.Client(headers={"User-Agent": UA}, follow_redirects=True, timeout=30)
+
+
+def norm(s: str) -> str:
+    s = html.unescape(s).casefold().replace("’", "'")
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", s)).strip()
+
+
+def spotify_episode_meta(url: str) -> tuple[str, str]:
+    """Return (episode title, show name) for a Spotify episode URL, read from Spotify's embed player data."""
+    episode_id = urlparse(url).path.rstrip("/").split("/")[-1]
+    # Spotify serves a JS-only page to full browser user agents; the plain one gets the server-rendered data.
+    with httpx.Client(headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=True, timeout=30) as c:
+        page = c.get(f"https://open.spotify.com/embed/episode/{episode_id}").raise_for_status().text
+    blob = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', page, re.S)
+    if not blob:
+        raise ResolveError(f"Spotify's embed page had no episode data for {url} (page layout changed?).")
+    entity = next((d for d in walk(json.loads(blob.group(1))) if d.get("title") and d.get("subtitle")), None)
+    if not entity:
+        raise ResolveError(f"Could not find the episode title and show name in Spotify's data for {url}.")
+    return entity["title"], entity["subtitle"]
+
+
+def walk(node):
+    if isinstance(node, dict):
+        yield node
+        for v in node.values():
+            yield from walk(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from walk(v)
+
+
+def itunes_feeds(show: str) -> list[str]:
+    with http() as c:
+        results = c.get(
+            "https://itunes.apple.com/search",
+            params={"term": show, "entity": "podcast", "limit": 25},
+        ).raise_for_status().json()["results"]
+    feeds = [r["feedUrl"] for r in results if r.get("feedUrl") and fuzz.ratio(norm(r["collectionName"]), norm(show)) >= 90]
+    if not feeds:
+        found = ", ".join(r.get("collectionName", "?") for r in results[:8]) or "nothing"
+        raise ResolveError(f"Show '{show}' isn't in the Apple Podcasts directory (found: {found}).")
+    return feeds
+
+
+def find_in_feed(feed_url: str, title: str) -> Episode | None:
+    feed = feedparser.parse(feed_url, agent=UA)
+    entries = [e for e in feed.entries if e.get("enclosures")]
+    target = norm(title)
+    exact = [e for e in entries if norm(e.title) == target]
+    if exact:
+        hit = exact[0]
+    else:
+        scored = sorted(((fuzz.token_sort_ratio(norm(e.title), target), e) for e in entries), key=lambda t: -t[0])
+        if not scored or scored[0][0] < TITLE_MATCH_MIN:
+            return None
+        hit = scored[0][1]
+    return Episode(
+        title=hit.title,
+        show=feed.feed.get("title", ""),
+        published=hit.get("published", ""),
+        source_url="",
+        audio_url=hit.enclosures[0].href,
+    )
+
+
+def resolve_spotify(url: str) -> Episode:
+    if "/episode/" not in urlparse(url).path:
+        raise ResolveError("That Spotify link isn't an episode. Open the episode and use Share > Copy link.")
+    title, show = spotify_episode_meta(url)
+    logger.info(f"Spotify: '{title}' from '{show}'")
+    feeds = itunes_feeds(show)
+    for feed_url in feeds:
+        ep = find_in_feed(feed_url, title)
+        if ep:
+            logger.info(f"Found in public feed {feed_url}")
+            return Episode(ep.title, ep.show or show, ep.published, url, ep.audio_url)
+    raise ResolveError(
+        f"'{title}' isn't in any public feed for '{show}' ({len(feeds)} checked). "
+        "It's probably Spotify-exclusive, which can't be downloaded."
+    )
+
+
+def resolve_generic(url: str) -> Episode:
+    with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "noplaylist": True}) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info.get("_type") == "playlist":
+        raise ResolveError("That link is a whole show or playlist. Pass a link to one episode.")
+    date = info.get("upload_date") or ""
+    published = f"{date[:4]}-{date[4:6]}-{date[6:]}" if len(date) == 8 else ""
+    show = info.get("series") or info.get("album") or info.get("channel") or info.get("uploader") or ""
+    return Episode(info.get("title") or "Untitled", show, published, url, url)
+
+
+def resolve(url: str) -> Episode:
+    host = urlparse(url).netloc.lower()
+    if host.endswith("spotify.com") or host == "spotify.link":
+        if host == "spotify.link":
+            with http() as c:
+                url = str(c.get(url).url).split("?")[0]
+        return resolve_spotify(url)
+    return resolve_generic(url)
+
+
+# ---------- download ----------
+
+def download(ep: Episode, out_dir: Path, stem: str) -> Path:
+    existing = [p for p in out_dir.glob(f"{stem}.*") if p.suffix in AUDIO_EXTS_MW_READS]
+    if existing:
+        logger.info(f"Audio already downloaded: {existing[0].name}")
+        return existing[0]
+    opts = {
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
+        "outtmpl": str(out_dir / f"{stem}.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": False,
+    }
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(ep.audio_url, download=True)
+        path = Path(ydl.prepare_filename(info))
+    if not path.exists():
+        raise RuntimeError(f"yt-dlp reported success but {path} is missing.")
+    return path if path.suffix in AUDIO_EXTS_MW_READS else to_m4a(path)
+
+
+def to_m4a(path: Path) -> Path:
+    dest = path.with_suffix(".m4a")
+    logger.info(f"Converting {path.suffix} to .m4a for MacWhisper")
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(path), "-vn", "-c:a", "aac", "-b:a", "192k", str(dest)], check=True)
+    path.unlink()
+    return dest
+
+
+# ---------- transcription ----------
+
+def transcribe(audio: Path, json_out: Path, model: str, language: str | None, speakers: bool) -> dict:
+    if json_out.exists():
+        logger.info(f"Reusing existing transcript data: {json_out.name}")
+        return json.loads(json_out.read_text())
+    cmd = ["mw", "transcribe", str(audio), "--format", "json", "--model", model, "-o", str(json_out),
+           "--speakers" if speakers else "--no-speakers"]
+    if language:
+        cmd += ["--language", language]
+    logger.info("Transcribing: " + " ".join(cmd))
+    subprocess.run(cmd, check=True)
+    data = json.loads(json_out.read_text())
+    if not data.get("segments"):
+        json_out.unlink()
+        raise RuntimeError("MacWhisper returned an empty transcript. Is the audio silent or the language wrong?")
+    return data
+
+
+# ---------- markdown ----------
+
+def ts(ms: int) -> str:
+    s = ms // 1000
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60:02d}:{s % 60:02d}"
+
+
+def seg_text(seg: dict) -> str:
+    words = seg.get("words") or []
+    return "".join(w["text"] for w in words) if words else " " + seg["text"].strip()
+
+
+def paragraphs(segments: list[dict]) -> list[tuple[str, int, str]]:
+    out: list[list] = []
+    for seg in segments:
+        spk = seg.get("speaker") or ""
+        if out and out[-1][0] == spk and seg["start"] - out[-1][1] < PARAGRAPH_MAX_MS:
+            out[-1][2] += seg_text(seg)
+        else:
+            out.append([spk, seg["start"], seg_text(seg)])
+    return [(spk, start, re.sub(r"\s+", " ", text).strip()) for spk, start, text in out]
+
+
+def md_escape(text: str) -> str:
+    return re.sub(r"([\\`*_#<>\[\]])", r"\\\1", text)
+
+
+def render_markdown(ep: Episode, data: dict, audio: Path, model: str) -> str:
+    segs = data["segments"]
+    meta = [
+        ("Show", ep.show),
+        ("Published", ep.published),
+        ("Source", ep.source_url),
+        ("Duration", ts(segs[-1]["end"])),
+        ("Audio file", audio.name),
+        ("Transcribed with", f"MacWhisper ({model})"),
+    ]
+    head = [f"# {md_escape(ep.title)}", ""] + [f"- **{k}:** {v}" for k, v in meta if v] + ["", "---", ""]
+    body = [
+        (f"**{spk}** · `{ts(start)}`\n\n" if spk else f"`{ts(start)}` ") + md_escape(text) + "\n"
+        for spk, start, text in paragraphs(segs)
+    ]
+    return "\n".join(head + body)
+
+
+# ---------- CLI ----------
+
+def preflight() -> None:
+    missing = [t for t in ("mw", "ffmpeg") if not shutil.which(t)]
+    if missing:
+        raise typer.BadParameter(f"Missing required tools: {', '.join(missing)}. Install MacWhisper's CLI / `brew install ffmpeg`.")
+
+
+@app.command()
+def main(
+    url: str = typer.Argument(..., help="Episode link: Spotify, Apple Podcasts, YouTube, a direct audio link, or anything yt-dlp supports."),
+    out_dir: Path = typer.Option(Path.home() / "Podcasts" / "transcripts", "--out-dir", "-d", help="Where each episode's folder is created."),
+    model: str = typer.Option(DEFAULT_MODEL, "--model", "-m", help="MacWhisper model (see `mw models list`)."),
+    language: str | None = typer.Option(None, "--language", "-l", help="Source language code, e.g. en. Default: MacWhisper's setting."),
+    speakers: bool = typer.Option(True, "--speakers/--no-speakers", help="Label who is speaking."),
+    redo: bool = typer.Option(False, "--redo", help="Re-run transcription even if a transcript exists."),
+) -> None:
+    """Download a podcast episode and save a full Markdown transcript."""
+    preflight()
+    ep = resolve(url.strip())
+    console.print(f"[bold]{ep.title}[/bold]" + (f"  [dim]({ep.show})[/dim]" if ep.show else ""))
+
+    stem = slugify(f"{ep.show} {ep.title}" if ep.show else ep.title, max_length=120) or "episode"
+    folder = out_dir.expanduser() / stem
+    folder.mkdir(parents=True, exist_ok=True)
+
+    audio = download(ep, folder, stem)
+    json_out = folder / f"{stem}.whisper.json"
+    if redo and json_out.exists():
+        json_out.unlink()
+    data = transcribe(audio, json_out, model, language, speakers)
+
+    md_path = folder / f"{stem}.md"
+    md_path.write_text(render_markdown(ep, data, audio, model))
+    console.print(f"[green]Transcript:[/green] {md_path}")
+
+
+if __name__ == "__main__":
+    try:
+        app()
+    except (ResolveError, yt_dlp.utils.DownloadError, subprocess.CalledProcessError, httpx.HTTPError) as err:
+        console.print(f"[bold red]Failed:[/bold red] {err}")
+        raise SystemExit(1)
