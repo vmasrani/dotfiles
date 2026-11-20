@@ -391,10 +391,9 @@ for cmd in [
 ]:
     expect(cmd, guard(cmd), "allow")
 
-print("\n== unqueued_heavy_guard: pre-dev integration (concurrent-work rule) ==")
-# CLAUDE.md: "Concurrent work = pre-dev integration" -- while refs/heads/pre-dev
-# exists, heavy gates are denied off pre-dev EVEN WHEN CORRECTLY QUEUED, since
-# the whole point is that workers never run their own gate, queued or not.
+print("\n== unqueued_heavy_guard: stale pre-dev branch no longer blocks queued gates ==")
+# 2026-11-19: the pre-dev integration guard was removed (per-PR gate replaced
+# waves). Only the queue rule applies, whatever branches exist.
 
 
 def guard_cwd(command, cwd):
@@ -425,93 +424,25 @@ with tempfile.TemporaryDirectory() as td:
     sh("git", "branch", "pre-dev")
 
     expect(
-        "issue-1 branch: queue just ci-fast -> deny (pre-dev active)",
+        "issue-1 branch, pre-dev exists: queue just ci-fast -> allow",
         guard_cwd("queue just ci-fast", str(root)),
-        "deny",
+        "allow",
     )
     expect(
-        "issue-1 branch: just ci-fast -> deny (pre-dev active)",
+        "issue-1 branch, pre-dev exists: queue cargo nextest run -> allow",
+        guard_cwd("queue cargo nextest run", str(root)),
+        "allow",
+    )
+    expect(
+        "issue-1 branch, pre-dev exists: just ci-fast unqueued -> deny (queue rule)",
         guard_cwd("just ci-fast", str(root)),
         "deny",
     )
-    # Builds are not gates: a worker still builds on its own branch, queued.
     expect(
-        "issue-1 branch: queue cargo build -> allow (builds are not gated by pre-dev)",
-        guard_cwd("queue cargo build", str(root)),
-        "allow",
-    )
-    expect(
-        "issue-1 branch: queue cargo nextest run --no-run -> allow (compile only)",
-        guard_cwd("queue cargo nextest run --no-run", str(root)),
-        "allow",
-    )
-    expect(
-        "issue-1 branch: queue cargo nextest run -> deny (test, pre-dev active)",
-        guard_cwd("queue cargo nextest run", str(root)),
-        "deny",
-    )
-    expect(
-        "issue-1 branch: cargo build unqueued -> deny (queue rule, not pre-dev)",
+        "issue-1 branch, pre-dev exists: cargo build unqueued -> deny (queue rule)",
         guard_cwd("cargo build", str(root)),
         "deny",
     )
-
-    sh("git", "checkout", "-q", "pre-dev")
-    expect(
-        "pre-dev branch: queue just ci-fast -> allow (the one gate)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "allow",
-    )
-
-    sh("git", "checkout", "-q", "issue-1")
-    sh("git", "branch", "-D", "pre-dev")
-    expect(
-        "issue-1 branch after pre-dev deleted: queue just ci-fast -> allow",
-        guard_cwd("queue just ci-fast", str(root)),
-        "allow",
-    )
-
-    # Numbered integration branches (pre-dev2, pre-dev3, ...) carry the same
-    # rules -- a second concurrent wave gets its own branch and its own gate.
-    sh("git", "branch", "pre-dev2")
-    expect(
-        "issue-1 branch: queue just ci-fast -> deny (pre-dev2 active)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "deny",
-    )
-    sh("git", "checkout", "-q", "pre-dev2")
-    expect(
-        "pre-dev2 branch: queue just ci-fast -> allow (its own one gate)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "allow",
-    )
-
-    sh("git", "checkout", "-q", "issue-1")
-    sh("git", "branch", "pre-dev")
-    expect(
-        "issue-1 branch: queue just ci-fast -> deny (pre-dev and pre-dev2 both active)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "deny",
-    )
-    sh("git", "checkout", "-q", "pre-dev2")
-    expect(
-        "pre-dev2 branch: queue just ci-fast -> allow (pre-dev also active)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "allow",
-    )
-
-    sh("git", "checkout", "-q", "issue-1")
-    sh("git", "branch", "-D", "pre-dev")
-    sh("git", "branch", "-D", "pre-dev2")
-    sh("git", "branch", "pre-development")
-    sh("git", "branch", "pre-dev-foo")
-    expect(
-        "issue-1 branch: queue just ci-fast -> allow (pre-development/pre-dev-foo don't match)",
-        guard_cwd("queue just ci-fast", str(root)),
-        "allow",
-    )
-    sh("git", "branch", "-D", "pre-development")
-    sh("git", "branch", "-D", "pre-dev-foo")
 
 print("\n== hook <-> queue: the names the guard accepts must really exist ==")
 # The guard treats a command as safe when it starts with `queue`. If the tool

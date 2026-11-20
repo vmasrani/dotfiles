@@ -1,6 +1,6 @@
 ---
 name: rust-gates
-description: Rust build/test/bench doctrine — the `queue` prefix rules, sccache/cargo-clean policy, test-count reconciliation, benchmark economy (never re-measure stored numbers), and the multi-worker integration-branch workflow. Load BEFORE the first cargo test/nextest/bench, `just test*|ci-fast|ci-deep`, `queue` call, benchmark/profile run, or Rust wave dispatch in a session — and put "run /rust-gates first" in every Rust worker prompt. Self-invoke; do not wait to be asked.
+description: Rust build/test/bench doctrine — the `queue` prefix rules, sccache/cargo-clean policy, test-count reconciliation, benchmark economy (never re-measure stored numbers), and the multi-worker workflow (small boxes implement, one large box runs the full suite per PR, a red gate goes back to its author). Load BEFORE the first cargo test/nextest/bench, `just test*|ci-fast|ci-deep`, `queue` call, benchmark/profile run, or Rust worker dispatch in a session — and put "run /rust-gates first" in every Rust worker prompt. Self-invoke; do not wait to be asked.
 ---
 
 # Rust / build-gate doctrine
@@ -14,7 +14,7 @@ Binding for any Rust repo or queued build/test/bench gate. Kept out of the alway
 - Compound commands go as ONE quoted string — `queue 'cd /repo && cargo test'`, never `queue cd /repo && cargo test` (the shell splits on `&&` first).
 - A pause before output is the QUEUE, not a hang — check `queue -l`, never re-run. Run long suites detached (`run_in_background`).
 - `| tail` destroys the exit code — read `queue --exit-code --last` before claiming a pass.
-- Agents write, the lead builds — ONE process compiles and runs the suite.
+- ONE process runs the full suite per PR: the gate box (or, as the stated fallback, the lead on this Mac). Implementing agents compile and run only their related tests.
 - Everything else — `--solo`, `--priority`, slots, how the gate works, the settled don't-re-investigate list: `~/dotfiles/maintained_global_claude/queue-reference.md`.
 - **Prefer `queue cargo nextest run --workspace` over `cargo test`.** Fail-fast is off via the seeded `.config/nextest.toml` (sweep-then-assert); per-job parallelism is capped by `NEXTEST_TEST_THREADS` (cpus/`QUEUE_SLOTS` from `.zshenv`) — never pass `-j`/`--test-threads` ad hoc. Reconcile counts from nextest's `Summary [ … ] N tests run: N passed` line. `cargo nextest --version|show-config|self`, `cargo fmt|metadata|tree|update|add|search` do not compile or run tests and stay unqueued; `cargo nextest list|archive` and `cargo test --list|--no-run` compile, so they are queued.
 
@@ -60,9 +60,14 @@ Every solo-queue benchmark/profile run must be justified by a question ONLY that
 - **Persist every expensive result durably at birth** — CSV/log named with commit SHA + corpus + flags, in the shared experiment dir, never only /tmp or a session transcript. A number that isn't stored WILL be re-bought at full price.
 - **Plans and handoffs must carry the reuse map:** which numbers already exist, where, and at what SHA — so the next session extends the dataset instead of regenerating it.
 
-## Multi-worker waves — pre-dev integration FIRST, measure, THEN review
+## Multi-worker work — small boxes implement, one large box tests (owner, 2026-11-19)
 
-- This is the Rust instance of the Concurrent lane in `.agent-workflow/AGENT_WORKFLOW.md` (branch `pre-dev`, one gate; user mandate 2026-08-20).
-- On `pre-dev`, run the wave's HEADLINE measurement (release benchmark/yardstick on re-pressed fixtures) BEFORE the single gate.
-- Review effort is never spent on a result that doesn't move the number; the `pre-dev` branch IS the batch.
-- **No author≠merger rule.** The agent that wrote a PR may review and merge it into `dev` itself once the pre-dev gate is green. The ONLY merge that needs someone else is `dev → main`, which remains the user's alone. Repos still carrying the old "separate review agent" clause in `.agent-workflow/AGENT_WORKFLOW.md` are stale — sync the kit policy rather than obeying them.
+This replaces "pre-dev integration first" (the wave lane of 2026-08-20). No `pre-dev*` branch is cut; ones that still exist finish under the old rule.
+
+- **One issue → one branch → one PR into `dev` → one full gate per PR.** Mechanics: the "Default lane" in the repo's `CLAUDE.md` / `.agent-workflow/AGENT_WORKFLOW.md`.
+- **The implementing agent (16-vCPU cloud box, one agent per box) never runs the full suite.** It compiles and runs FILTERED tests only (`-p <crate>`, the gate's feature spelling, a test-name filter; confirm the filter selected a non-zero count) plus `just worker-check`, all through `queue` in the background. `just merge-gate`, `ci-fast`, `test-fast` and unfiltered `cargo test` / `nextest` belong to the gate box.
+- **The full suite runs on the large gate box (64 vCPU, local NVMe)** as the `pr-gate` check on the PR merged with current `dev`, and once more as `train-gate` on the combination being landed. On this Mac the full gate runs only as the stated fallback (`queue --solo 'just merge-gate'`, reason commented on the PR), or in a repo with no cloud gate boxes.
+- **A red gate goes back to the agent that wrote the change:** resume its run (`resume_run=<run id>`, conversation intact) with the failing tests and their output as the instruction. A fresh agent one effort higher is for an agent that built the wrong thing, failed that fix once already, or has a very long conversation.
+- **Measure once per train, not per PR:** the HEADLINE measurement (release benchmark / real-cart ladder) runs on the train head before the train PR merges; review effort is never spent on a result that doesn't move the number. `just install` once per train.
+- **Tests must fit the gate box, not only the Mac:** a test near the 10 s per-test limit on the Mac is over it on cloud cores. Aim for well under 3 s per test alone.
+- **No author≠merger rule.** The agent that wrote a PR may review and merge it into `dev` itself once its gate is green. The ONLY merge that needs someone else is `dev → main`, which remains the user's alone. Repos still carrying the old "separate review agent" clause in `.agent-workflow/AGENT_WORKFLOW.md` are stale — sync the kit policy rather than obeying them.
