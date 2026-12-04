@@ -1,0 +1,157 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["rich>=13", "typer>=0.12"]
+# ///
+"""Render a Claude Code session (.jsonl on stdin) the way Claude Code shows it in the terminal.
+
+  ⏺ assistant text (markdown)
+  ⏺ Bash(cargo test …)
+    ⎿  first lines of the result … +N lines
+  > a real user / lead message
+  ⎿  background task finished
+"""
+import json
+import os
+import re
+import sys
+
+import typer
+from rich.console import Console, Group
+from rich.markdown import Markdown
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+TOOL_ARG = {
+    "Bash": "command", "Read": "file_path", "Edit": "file_path", "Write": "file_path",
+    "MultiEdit": "file_path", "NotebookEdit": "notebook_path", "Grep": "pattern", "Glob": "pattern",
+    "WebFetch": "url", "WebSearch": "query", "Agent": "description", "Task": "description",
+    "Skill": "skill", "SendMessage": "summary",
+}
+REPO_PREFIX = re.compile(r"/opt/actions-runner/_work/[^/]+/[^/ ]+/?")
+CD_PREFIX = re.compile(r"cd /opt/actions-runner/\S+\s*(;|&&)\s*")
+BG_NOISE = re.compile(r"^Command running in background with ID: (\w+)")
+
+
+def line(*parts) -> Text:
+    t = Text.assemble(*parts)
+    t.no_wrap, t.overflow = True, "ellipsis"
+    return t
+
+
+def one_line(s: str, k: int) -> str:
+    s = re.sub(r"\s+", " ", REPO_PREFIX.sub("", CD_PREFIX.sub("", s or ""))).strip()
+    return s if len(s) <= k else s[: k - 1] + "…"
+
+
+def tool_call(block: dict, width: int):
+    name, inp = block.get("name", "?"), block.get("input", {}) or {}
+    key = TOOL_ARG.get(name)
+    arg = inp.get(key) if key else None
+    if arg is None:
+        arg = next((v for v in inp.values() if isinstance(v, str)), "")
+    if name == "TodoWrite":
+        todos = inp.get("todos", [])
+        lines = [Text.assemble(("⏺ ", "green"), ("Update Todos", "bold"))]
+        mark = {"completed": ("☒ ", "dim strike"), "in_progress": ("☐ ", "bold"), "pending": ("☐ ", "")}
+        for t in todos:
+            m, style = mark.get(t.get("status"), ("☐ ", ""))
+            lines.append(Text("  ⎿  " if t is todos[0] else "     ", "dim") + Text(m + t.get("content", ""), style))
+        return Group(*lines)
+    bg = " ⧗ background" if inp.get("run_in_background") else ""
+    return line(("⏺ ", "green"), (name, "bold"), ("(", "dim"),
+                (one_line(str(arg), max(20, width - len(name) - len(bg) - 6)), "cyan"), (")", "dim"), (bg, "yellow"))
+
+
+def tool_result(block: dict, width: int):
+    c = block.get("content", "")
+    if isinstance(c, list):
+        c = "\n".join(x.get("text", "") for x in c if isinstance(x, dict))
+    c = REPO_PREFIX.sub("", c or "")
+    lines = [l for l in c.splitlines() if l.strip()] or ["(no output)"]
+    if (m := BG_NOISE.match(lines[0])):
+        return line(("  ⎿  ", "dim"), (f"started in background ({m.group(1)})", "yellow dim"))
+    shown, more = lines[:3], len(lines) - 3
+    style = "red" if block.get("is_error") else "grey62"
+    out = Text()
+    for i, l in enumerate(shown):
+        out.append("  ⎿  " if i == 0 else "     ", "dim")
+        out.append(one_line(l, width - 6) + "\n", style)
+    if more > 0:
+        out.append(f"     … +{more} lines\n", "dim")
+    out.rstrip()
+    return out
+
+
+def user_text(s: str, width: int):
+    if s.lstrip().startswith("<task-notification>"):
+        summ = re.search(r"<summary>(.*?)</summary>", s, re.S)
+        st = re.search(r"<status>(.*?)</status>", s)
+        return line(("  ⎿  ", "dim"), ("⧗ background task ", "yellow dim"),
+                    ((st.group(1) if st else "update"), "yellow"),
+                    (f"  {one_line(re.sub(r'^Background command \"(.*?)\"? *(completed.*)?$', r'\1', summ.group(1)), width)}" if summ else "", "dim"))
+    if s.lstrip().startswith("<system-reminder>"):
+        return None
+    return Panel(Text(s.strip()[:1500]), border_style="magenta", title="message to agent",
+                 title_align="left", padding=(0, 1))
+
+
+def render(entries: list[dict], width: int):
+    for e in entries:
+        t = (e.get("timestamp") or "")[11:19]
+        msg = e.get("message") or {}
+        content = msg.get("content")
+        if e.get("type") == "user":
+            if isinstance(content, str):
+                r = user_text(content, width)
+                if r is not None:
+                    yield t, r
+                continue
+            for b in content or []:
+                if b.get("type") == "tool_result":
+                    yield None, tool_result(b, width)
+                elif b.get("type") == "text":
+                    r = user_text(b.get("text", ""), width)
+                    if r is not None:
+                        yield t, r
+        elif e.get("type") == "assistant":
+            for b in content or []:
+                if b.get("type") == "text" and b.get("text", "").strip():
+                    g = Table.grid(padding=(0, 1))
+                    g.add_column(width=1, no_wrap=True)
+                    g.add_column(ratio=1)
+                    g.add_row(Text("⏺", "bold white"), Markdown(REPO_PREFIX.sub("", b["text"])))
+                    yield t, g
+                elif b.get("type") == "tool_use":
+                    yield t, tool_call(b, width)
+
+
+def main(n: int = typer.Option(60, help="last N session entries"),
+         header: str = typer.Option("", help="title line")):
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or os.environ.get("COLUMNS") or 120)
+    con = Console(force_terminal=True, width=width, highlight=False)
+    raw = sys.stdin.read().splitlines()
+    # a checkpoint can be cut while the agent is writing its last line: only that line may be torn
+    if raw and not raw[-1].rstrip().endswith("}"):
+        raw = raw[:-1]
+    entries = [json.loads(l) for l in raw if l.strip()]
+    entries = [e for e in entries if e.get("type") in ("user", "assistant")][-n:]
+    if header:
+        con.print(Text(header, "bold reverse"))
+    last = None
+    for t, r in render(entries, width):
+        if t and t[:5] != last:  # a dim minute stamp when the minute changes
+            con.print(Text(t[:5], "dim"), justify="right")
+            last = t[:5]
+        if not isinstance(r, Text) or not r.plain.startswith("  ⎿"):
+            con.print()  # a blank line before each turn, as Claude Code does
+        if isinstance(r, Text):
+            con.print(r, no_wrap=True, overflow="ellipsis")
+        else:
+            con.print(r)
+
+
+if __name__ == "__main__":
+    typer.run(main)

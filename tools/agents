@@ -1,0 +1,140 @@
+#!/usr/bin/env zsh
+# agents — fzf browser over GitHub Actions runs, in the style of ~/dotfiles/tools/rfz.
+#   two modes (ctrl-t switches):
+#     1. agents  — running cloud agents (claude-agent.yml); preview = what the agent is doing (agent-peek)
+#     2. actions — every run of every workflow, newest first; preview = jobs + steps (+ failed log lines)
+#   enter: agents → follow that agent live · actions → full log in bat
+#   ctrl-o: open on GitHub · ctrl-r: refresh now · ctrl-a: agents incl. finished
+# Speed: the list is drawn from a cache at once; a background loop refreshes the cache (two gh calls,
+# in parallel) and prefetches every running agent's checkpoint in ONE git fetch, then pushes the new
+# list into fzf (--listen). Previews read local data only; finished runs' previews are cached forever.
+set -u
+# Settings live outside these public dotfiles: ~/.config/agents/env sets
+#   AGENTS_REPO=owner/name      the GitHub repo whose claude-agent.yml runs are listed
+#   AGENTS_GITDIR=/path/to/clone a local clone of it (checkpoints are fetched into refs/remotes/peek/*)
+[[ -r ~/.config/agents/env ]] && source ~/.config/agents/env
+[[ -n ${AGENTS_REPO:-} && -n ${AGENTS_GITDIR:-} ]] || { print -u2 "FAIL: set AGENTS_REPO and AGENTS_GITDIR in ~/.config/agents/env"; exit 2 }
+REPO=$AGENTS_REPO GITDIR=$AGENTS_GITDIR
+C=~/.cache/agents; mkdir -p $C/runs
+self=${0:A}
+
+ansi_agents='
+  (if .status != "completed" then "\u001b[33m● running\u001b[0m"
+   elif .conclusion == "success" then "\u001b[32m✓ done   \u001b[0m"
+   else "\u001b[31m✗ \(.conclusion)\u001b[0m" end) as $s
+  | [.databaseId, $m.i, $s,
+     "\u001b[1m#\($m.i)\u001b[0m  \($m.t)\(if ($m.r != "" and $m.r != $R) then "  \u001b[36m[\($m.r|split("/")[-1])]\u001b[0m" else "" end)"]
+  | @tsv'
+parse='(.displayTitle | (capture("^#(?<i>[0-9]+) (?<t>.*) · (?<r>\\S+)$")
+         // (capture("^agent (?<r>\\S+) #(?<i>[0-9]+)$") | .t = ($T[.r + "#" + .i] // ""))
+         // {i: "", t: "", r: ""})) as $m | select($m.i != "")'
+
+refresh() {
+  local tmp=$(mktemp -d $C/tmp.XXXX)
+  gh run list -R $REPO --workflow claude-agent.yml --limit 60 \
+    --json databaseId,displayTitle,status,conclusion > $tmp/agents.json &
+  gh run list -R $REPO --limit 100 \
+    --json databaseId,workflowName,displayTitle,status,conclusion,createdAt > $tmp/actions.json &
+  wait
+  [[ -s $tmp/agents.json && -s $tmp/actions.json ]] || { rm -rf $tmp; return 1 }
+  # titles of runs named the old way ("agent <repo> #<n>"): fetched once per issue, cached forever
+  [[ -s $C/titles.json ]] || print '{}' > $C/titles.json
+  local missing=($(jq -r --slurpfile T $C/titles.json '.[] | .displayTitle
+      | capture("^agent (?<r>\\S+) #(?<i>[0-9]+)$")? | "\(.r)#\(.i)" | select($T[0][.] == null)' $tmp/agents.json | sort -u))
+  if (( ${#missing} )); then
+    for k in $missing; do
+      ( print -r -- "{\"$k\": $(gh issue view ${k#*\#} -R ${k%\#*} --json title --jq .title | jq -R .)}" > $tmp/t.${k//[^0-9a-z]/_} ) &
+    done; wait
+    jq -s add $C/titles.json $tmp/t.* > $tmp/titles.json && mv $tmp/titles.json $C/titles.json
+  fi
+  local T=$(cat $C/titles.json)
+  jq -r --argjson T "$T" --arg R "$REPO" ".[] | select(.status != \"completed\") | $parse | $ansi_agents" $tmp/agents.json > $tmp/agents.tsv
+  jq -r --argjson T "$T" --arg R "$REPO" ".[] | $parse | $ansi_agents" $tmp/agents.json > $tmp/agents-all.tsv
+  jq -r '.[] | (if .status != "completed" then "\u001b[33m● \(.status)\u001b[0m"
+                elif .conclusion == "success" then "\u001b[32m✓\u001b[0m"
+                elif .conclusion == "skipped" then "\u001b[90m-\u001b[0m"
+                else "\u001b[31m✗ \(.conclusion)\u001b[0m" end) as $s
+       | [.databaseId,
+          (if .workflowName == "Claude agent" then ((.displayTitle | capture("^#(?<i>[0-9]+) ").i?) // (.displayTitle | capture("#(?<i>[0-9]+)$").i?) // "") else "" end),
+          $s, "\u001b[36m\(.workflowName)\u001b[0m  \(.displayTitle)  \u001b[90m\(.createdAt[5:16]|sub("T";" "))\u001b[0m"]
+       | @tsv' $tmp/actions.json > $tmp/actions.tsv
+  mv $tmp/agents.tsv $tmp/agents-all.tsv $tmp/actions.tsv $C/; rm -rf $tmp
+  prefetch
+}
+
+# one ls-remote + one fetch for every running agent's latest checkpoint
+prefetch() {
+  local issues=($(cut -f2 $C/agents.tsv | sort -u))
+  (( ${#issues} )) || return 0
+  local specs=() ref
+  local refs=$(git -C $GITDIR ls-remote origin 'refs/heads/agent-ckpt/*' | awk '{print $2}')
+  for i in $issues; do
+    ref=$(print -r -- $refs | rg "^refs/heads/agent-ckpt/issue-$i/run-" | sort -t- -k4 -n | tail -1)
+    [[ -n $ref ]] && specs+=("+${ref}:refs/remotes/peek/$i")
+  done
+  (( ${#specs} )) && git -C $GITDIR fetch -q origin $specs 2>/dev/null
+  return 0
+}
+
+# background: refresh, push the new list into fzf, repeat every 45 s; stops when fzf is gone
+feeder() {
+  local port=$1 ok k
+  while true; do
+    refresh
+    ok=0
+    for k in {1..100}; do
+      curl -fs -XPOST "localhost:$port" -d "reload-sync($self --cat)" && { ok=1; break }
+      [[ -e $C/done.$port ]] && return 0
+      sleep 0.1
+    done
+    (( ok )) || return 0
+    sleep 45
+  done
+}
+
+case ${1:-} in
+  --refresh) refresh; exit ;;
+  --cat)  # current mode's list
+    f=$C/$(cat $C/mode 2>/dev/null || print agents).tsv
+    [[ -s $f ]] && cat $f || print -r -- $'\t\t…\tloading (first run fetches from GitHub)'
+    exit ;;
+  --mode) print -r -- $2 > $C/mode; exec $self --cat ;;
+  --preview)   # <run id> <issue or empty>
+    [[ -n ${2:-} ]] || exit 0
+    if [[ -n ${3:-} ]]; then AGENT_PEEK_LOCAL=1 exec agent-peek $3 80; fi
+    f=$C/runs/$2.txt
+    [[ -s $f ]] && exec cat $f
+    out=$(gh run view $2 -R $REPO 2>&1)
+    sc=$(gh run view $2 -R $REPO --json status,conclusion --jq '"\(.status) \(.conclusion)"')
+    [[ $sc == *failure ]] && out+=$'\n\n── failed step log (last 40 lines) ──\n'$(gh run view $2 -R $REPO --log-failed 2>&1 | tail -40 | cut -c1-220)
+    print -r -- $out
+    [[ $sc == completed* ]] && print -r -- $out > $f   # finished runs never change
+    exit ;;
+  --enter)
+    [[ -n ${2:-} ]] || exit 0
+    if [[ -n ${3:-} ]]; then exec agent-peek $3 60 --follow; fi
+    f=$C/runs/$2.log
+    [[ -s $f ]] || gh run view $2 -R $REPO --log > $f 2>&1
+    bat --paging=always --style=plain --language=log $f
+    exit ;;
+  -*) print -u2 "unknown option $1"; exit 2 ;;
+esac
+
+print agents > $C/mode
+port=$(( 20000 + RANDOM % 20000 ))
+feeder $port >/dev/null 2>&1 &
+bg=$!
+
+$self --cat | fzf --tmux 95% --listen $port --ansi --delimiter='\t' --with-nth=3,4 --no-sort \
+  --prompt '1. agents> ' \
+  --header 'enter: follow/log · ctrl-o: GitHub · ctrl-t: agents/actions · ctrl-a: +finished · ctrl-r: refresh' \
+  --preview "$self --preview {1} {2}" --preview-window 'right,62%,wrap,follow' \
+  --bind 'focus:transform-preview-label:echo " {4} "' \
+  --bind "enter:execute($self --enter {1} {2})" \
+  --bind "ctrl-o:execute-silent([[ -n {1} ]] && gh run view {1} -R $REPO --web)" \
+  --bind "ctrl-a:change-prompt(1. agents (all)> )+reload($self --mode agents-all)" \
+  --bind "ctrl-t:transform:[[ \$FZF_PROMPT == 1.* ]] &&
+      echo 'change-prompt(2. actions> )+reload($self --mode actions)' ||
+      echo 'change-prompt(1. agents> )+reload($self --mode agents)'" \
+  --bind "ctrl-r:reload-sync($self --refresh; $self --cat)"
+touch $C/done.$port; kill $bg 2>/dev/null; rm -f $C/done.$port
