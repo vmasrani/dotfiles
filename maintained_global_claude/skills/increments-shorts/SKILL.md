@@ -68,6 +68,12 @@ script as `uv run scripts/<name>.py ...` — works the same on every OS. Paths b
     Remind the user: in Studio set **"Related video"** to the full episode (the only tappable link from a Short; no API for it),
     and that the Shorts feed may ignore custom thumbnails. YouTube cannot replace a file: a fix = upload new, then
     `upload_youtube.py delete OLD_ID` (asks them to type the id back — only with explicit user confirmation).
+11. **Optional Buffer scheduling** (Instagram Reels / TikTok / YouTube via one Buffer account): setup in
+    `references/buffer-setup.md`; check with `uv run scripts/doctor.py --buffer`. Ask which channels and the time
+    (with UTC offset), then ALWAYS `--dry-run` first and show the user the captions:
+    `uv run scripts/buffer_post.py schedule deliverables/<slug>.mp4 --meta deliverables/<slug>.txt -c ig,tiktok --at ISO --dry-run`,
+    and on approval re-run without `--dry-run`. If step 10 already handles YouTube, leave `yt` out here so it isn't posted twice.
+    Missing key/gog/channel → the script names what to do; relay it, don't work around it. Never read or print the key.
 
 ## Ground rules
 
@@ -104,6 +110,7 @@ script as `uv run scripts/<name>.py ...` — works the same on every OS. Paths b
 | `thumbnails.py` | declarative thumbnail options + contact sheet |
 | `endtag.py`, `deliver.py` | end tag, deliverables |
 | `upload_youtube.py` | optional private upload, `schedule`, `thumbnail` (after processing), guarded `delete` |
+| `buffer_post.py` | optional Buffer scheduling: `channels`, `schedule` (Drive-hosted MP4), `posts`, guarded `delete` |
 | `mediatools.py`, `remotion_env.py`, `assets.py`, `pslib.py`, `psmedia.py` | shared libraries |
 
 Tests: `uv run --script scripts/test_<name>.py -q` for each `scripts/test_*.py`.

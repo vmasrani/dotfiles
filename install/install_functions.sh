@@ -667,7 +667,14 @@ install_dotfiles() {
 	if [[ "$(uname -s)" == "Darwin" ]]; then
 		htop_source="$dotfiles/htop/htoprc.macos"
 	fi
-	ensure_symlink "$htop_source" "$home/.config/htop/htoprc" "true"
+	# A past `sudo htop` leaves ~/.config/htop owned by root, which makes the
+	# replace below die with a bare "Permission denied". Name the fix instead.
+	local htop_dir="$home/.config/htop"
+	if [[ -e "$htop_dir" && ! -O "$htop_dir" ]]; then
+		gum_error "$htop_dir is owned by $(ls -ld "$htop_dir" | awk '{print $3}'), not $USER (usually left by 'sudo htop'). Fix: sudo chown -R \"$USER\" \"$htop_dir\" && ./setup.sh"
+		return 1
+	fi
+	ensure_symlink "$htop_source" "$htop_dir/htoprc" "true"
 
 }
 
