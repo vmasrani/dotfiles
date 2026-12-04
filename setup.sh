@@ -92,7 +92,7 @@ install_if_missing btop install_btop # Resource monitor with CPU, memory, disk, 
 install_if_missing ctop install_ctop # Container metrics and monitoring
 install_if_missing htop install_htop # Interactive process viewer (Homebrew on macOS, apt on Linux)
 install_if_missing bat install_bat # Syntax highlighting cat replacement
-install_if_missing tmux install_tmux # Terminal multiplexer for multiple sessions
+install_tmux # Terminal multiplexer; upgrades to latest source build (image support) when below 3.9
 
 # Install tmux plugins now that tmux is available (loud + verified; see fn)
 install_tmux_plugins

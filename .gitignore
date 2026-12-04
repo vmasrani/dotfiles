@@ -73,3 +73,5 @@ maintained_global_agy/plugins/marketplaces
 .agents/
 .gemini/
 /maintained_global_agy
+/maintained_global_claude/hooks/unqueued_heavy_guard.py.bak-20261119
+/maintained_global_claude/hooks/unqueued_heavy_guard.py.bak-20261119b

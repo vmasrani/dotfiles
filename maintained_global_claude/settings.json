@@ -191,5 +191,10 @@
   },
   "feedbackSurveyState": {
     "lastShownTime": 1754286002006
+  },
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium"
+    }
   }
 }

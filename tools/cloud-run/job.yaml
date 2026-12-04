@@ -1,0 +1,16 @@
+# Template. cloud-run fills @@KEY@@ from ~/.config/cloud-run/<profile>.env and writes the result to a private dir.
+name: cloud-run
+resources:
+  use_spot: true          # spot ONLY; never on-demand, never a fallback
+  region: @@CR_REGION@@
+  image_id: @@CR_IMAGE_ID@@
+  disk_size: 150
+@@RESOURCES@@
+file_mounts:
+  ~/jobs: @@JOBS_STAGE@@
+envs:
+  JOB: ""
+  RUN_ID: ""
+  S3_PREFIX: ""
+  CR_REGION: ""
+run: bash ~/jobs/$JOB.sh
