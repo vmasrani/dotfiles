@@ -39,7 +39,7 @@ batch), optionally followed by a short branch suffix.
      worktree. No per-issue claim comments.
    No other session may work on a claimed issue without an explicit handoff.
 
-If any local branch matches `^pre-dev[0-9]*$` (`git for-each-ref --format='%(refname:short)' refs/heads/ | rg '^pre-dev[0-9]*$'`), workers still branch from `dev` per steps 1–6 above but NEVER run a gate or open a per-issue PR — they merge `--no-ff` into that integration branch when done; this is the Concurrent lane, the DEFAULT whenever 2+ issues are in flight. Starting a second issue while one is already in flight and no integration branch exists? Create `pre-dev` from `dev` first (its own worktree), then proceed.
+Default lane (owner, 2026-11-19; replaces the pre-dev wave lane): every issue gets its own branch from `dev` and its own PR into `dev`, however many issues are in flight. Never create a `pre-dev*` branch; one that still exists is an old wave finishing under the old rule. The implementing agent (in the cloud: one agent per small box) compiles, runs only the tests related to its change plus `just worker-check`, and opens the PR as a draft; it never runs the full suite — the `pr-gate` check on the large gate box does, once the PR is ready. A red gate or a "fix first" review is routed back to the same agent by resuming its run.
 Full rules: `.agent-workflow/AGENT_WORKFLOW.md`.
 ## Chore mode: `/start-task chore <slug>`
 

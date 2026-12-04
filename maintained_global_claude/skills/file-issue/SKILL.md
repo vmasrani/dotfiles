@@ -69,6 +69,71 @@ wrong pointer costs more than no pointer.
 Use every section; write "none" rather than deleting a heading — the absence
 is information. Literal checklists and commands beat prose everywhere.
 
+**The body opens with the owner's section, above everything written for
+agents** (owner rule, 2026-11-19: the owner scans issues and could not tell
+what they did). Two parts, then a `---` divider:
+
+1. `**Summary**` — ONE paragraph in everyday words: what the thing is, what
+   happens today and why that is a problem (one concrete number if there is
+   one), what changes, what does not change or is left for later. No file
+   names, function names, flags the owner never types, or internal terms.
+2. `**How it works**` — a short, scannable breakdown: small paragraphs with
+   bold lead-ins, lists, and a before/after table. Cover: what is stored or
+   used and what its size depends on; why the answer stays correct; what the
+   cost grows with before and after; where the approach stops helping; which
+   numbers are measured and which are still to come. Never one long paragraph.
+
+Worked example (the approved shape, from cartridge #3241):
+
+```markdown
+**Summary**
+
+When you press a cart you can ask it to remember where a particular string
+appears, for example `--needle because`. Today that memory is only used in one
+narrow case: a plain `count` or `grep` for exactly that string across the whole
+cart. A SQL query like `WHERE text LIKE '%because%'` ignores it and reads all
+10 million rows, taking about 3.3 seconds. This issue makes the remembered list
+useful everywhere it can be: any text filter whose pattern contains the
+remembered string starts from the remembered rows and checks only those. On the
+Bluesky cart that is about 13,700 records to check instead of 10 million.
+Nothing new is stored in the cart, and queries that don't contain a remembered
+string behave exactly as before. It does not yet decide which strings to
+remember automatically; that is a separate follow-up.
+
+**How it works**
+
+A remembered string is stored as a short list per shard: which records contain
+it, and how many times. The list grows with how often the string appears, not
+with the size of the cart. For "because" on the 10-million-row cart:
+
+- 13,668 records in the list
+- about 34 KB on disk
+
+**Why the answer stays exact.** Any record that matches a longer or narrower
+filter must also contain the remembered string, so the list never misses a
+true match. It can include extras, so the query reads each candidate and
+applies the real filter to it.
+
+**How the cost scales.**
+
+| | Work grows with | On this cart |
+|---|---|---|
+| Today | every row in the cart | 10,000,000 rows read |
+| After | records containing the string | 13,668 records checked |
+
+**Why nothing new is stored.** The list already exists; the change only lets
+more kinds of query start from it.
+
+**Where it stops helping.** If the string is in most records, checking them
+one at a time is slower than reading the column straight through.
+
+**Not yet measured.** The cost of one candidate check on the real cart.
+
+---
+```
+
+Everything below the divider is for the implementing agent:
+
 ```markdown
 ## Goal
 One sentence. Then the user-visible outcome.

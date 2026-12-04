@@ -503,6 +503,14 @@ install_dotfiles() {
 		"$dotfiles/preview/pkl-preview.py:$bin/pkl-preview"
 		"$dotfiles/preview/onnx-preview.py:$bin/onnx-preview"
 
+		# Agent monitoring (repo + clone come from ~/.config/agents/env, never from these public files)
+		"$dotfiles/agents/agents:$bin/agents"
+		"$dotfiles/agents/agent-peek:$bin/agent-peek"
+		"$dotfiles/agents/agent-render:$bin/agent-render"
+		"$dotfiles/agents/agent-sources:$bin/agent-sources"
+		"$dotfiles/agents/actions-render:$bin/actions-render"
+		"$dotfiles/agents/agent-health:$bin/agent-health"
+
 		# iTerm2 SSH theme switcher
 		"$dotfiles/iterm2/ssh-themes/switch-ssh-theme:$bin/switch-ssh-theme"
 
@@ -612,10 +620,20 @@ install_dotfiles() {
 	# The one interactive step of the whole setup: back up pre-existing shell rc files
 	backup_conflicting_rc_files "${file_pairs[@]}"
 
+	# maintained_global_agy is git-ignored and local-only: skip its links on
+	# machines that do not have it instead of aborting setup on a failed ln.
+	local agy_dir="$dotfiles/maintained_global_agy"
+	if [ ! -d "$agy_dir" ]; then
+		gum_warning "Skipping agy links: $agy_dir does not exist on this machine"
+	fi
+
 	# Create all symlinks in a single loop
 	for pair in "${file_pairs[@]}"; do
 		source="${pair%%:*}"
 		target="${pair#*:}"
+		if [[ "$source" == "$agy_dir"/* && ! -d "$agy_dir" ]]; then
+			continue
+		fi
 
 		# Ensure the parent directory exists for any target we link.
 		mkdir -p "$(dirname "$target")"
@@ -636,7 +654,9 @@ install_dotfiles() {
 			skill_name="$(basename "$skill_dir")"
 			ensure_symlink "$skill_dir" "$dotfiles/maintained_global_claude/skills/$skill_name" "false"
 			ensure_symlink "$skill_dir" "$dotfiles/codex/skills/$skill_name" "false"
-			ensure_symlink "$skill_dir" "$dotfiles/maintained_global_agy/skills/$skill_name" "false"
+			if [ -d "$agy_dir/skills" ]; then
+				ensure_symlink "$skill_dir" "$agy_dir/skills/$skill_name" "false"
+			fi
 		done
 	fi
 
@@ -1064,13 +1084,68 @@ install_xsel() {
 	apt_install xsel
 }
 
-install_tmux() {
-	if [[ "$OS_TYPE" == "linux" ]]; then
-		apt_install tmux
-	elif [[ "$OS_TYPE" == "mac" ]]; then
-		brew install tmux
+# Image support (sixel) in tmux needs 3.9+, which is ahead of every packaged
+# release, so tmux is built from the latest source with --enable-sixel.
+TMUX_MIN_VERSION="3.9"
+
+# "tmux 3.7c" -> 3.7, "tmux next-3.9" -> 3.9; empty when tmux is absent.
+tmux_version() {
+	command_exists tmux || return 0
+	tmux -V | sed -E 's/^tmux (next-)?([0-9]+\.[0-9]+).*/\2/'
+}
+
+tmux_is_current() {
+	local have
+	have="$(tmux_version)"
+	[[ -n "$have" ]] && [[ "$(printf '%s\n%s\n' "$TMUX_MIN_VERSION" "$have" | sort -V | head -n1)" == "$TMUX_MIN_VERSION" ]]
+}
+
+build_tmux_from_source_linux() {
+	apt_install build-essential autoconf automake pkg-config bison libevent-dev libncurses-dev libutf8proc-dev git
+	local src
+	src="$(mktemp -d)"
+	git clone --depth 1 https://github.com/tmux/tmux.git "$src/tmux"
+	(
+		cd "$src/tmux" &&
+			sh autogen.sh &&
+			./configure --prefix=/usr/local --enable-sixel --enable-utf8proc &&
+			make -j"$(nproc)" &&
+			sudo make install
+	)
+	rm -rf "$src"
+	# Drop the packaged tmux so an old /usr/bin/tmux can never shadow the build.
+	if dpkg -s tmux >/dev/null 2>&1; then
+		sudo env DEBIAN_FRONTEND=noninteractive apt-get remove -y tmux
 	fi
-	gum_success "tmux installed successfully."
+	hash -r
+}
+
+install_tmux_head_mac() {
+	# A stable bottle cannot be upgraded to HEAD in place; replace it.
+	if brew list --versions tmux >/dev/null 2>&1; then
+		brew uninstall --ignore-dependencies tmux
+	fi
+	brew install --HEAD tmux # the formula builds with --enable-sixel
+	hash -r
+}
+
+# Idempotent: does nothing when tmux is already >= TMUX_MIN_VERSION.
+install_tmux() {
+	if tmux_is_current; then
+		gum_dim "tmux $(tmux_version) is current (>= $TMUX_MIN_VERSION)."
+		return 0
+	fi
+	gum_info "tmux '$(tmux_version)' is older than $TMUX_MIN_VERSION; building latest tmux from source..."
+	if [[ "$OS_TYPE" == "linux" ]]; then
+		build_tmux_from_source_linux
+	elif [[ "$OS_TYPE" == "mac" ]]; then
+		install_tmux_head_mac
+	fi
+	if ! tmux_is_current; then
+		gum_error "install_tmux: expected tmux >= $TMUX_MIN_VERSION after install, got '$(tmux -V 2>&1)' at '$(command -v tmux)'"
+		return 1
+	fi
+	gum_success "tmux $(tmux_version) installed. Run 'tmux kill-server' in every tmux layer so the new version takes over."
 }
 
 install_rg() {

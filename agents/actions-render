@@ -1,0 +1,167 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["rich>=13", "typer>=0.12"]
+# ///
+"""Preview of one GitHub Actions run for the `agents` browser: header panel, jobs -> steps tree,
+and on failure the tail of the failed step's log.
+
+  actions-render <run id>            render (uses ~/.cache/agents/runs/<id>.json when fresh enough)
+  actions-render <run id> --fetch    only refresh that cache (the feeder prefetches the visible runs)
+
+The repo comes from $AGENTS_REPO (set in ~/.config/agents/env). Finished runs never change, so their
+cache never expires; a running run's cache is trusted for 25 s.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import typer
+from rich.console import Console, Group
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from rich.tree import Tree
+
+FIELDS = "name,displayTitle,status,conclusion,event,headBranch,headSha,createdAt,startedAt,updatedAt,url,jobs"
+CACHE = Path.home() / ".cache" / "agents" / "runs"
+FRESH_SECS = 25
+LOG_LINES = 30
+ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]")  # real escapes, and the literal "^[[" gh writes for them
+LOG_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\S+Z ?")
+BAD = re.compile(r"error|FAIL|panicked|exit [1-9]", re.I)
+ICON = {"success": ("✓", "green"), "failure": ("✗", "red"), "cancelled": ("⊘", "grey62"),
+        "skipped": ("-", "grey50"), "timed_out": ("✗", "red"), "neutral": ("-", "grey50"),
+        "startup_failure": ("✗", "red"), "action_required": ("!", "yellow")}
+
+
+def when(s: str | None) -> datetime | None:
+    if not s or s.startswith("0001"):
+        return None
+    return datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+
+def secs(t: float) -> str:
+    t = int(max(t, 0))
+    return f"{t}s" if t < 90 else f"{t // 60}m{t % 60:02d}s" if t < 5400 else f"{t // 3600}h{t % 3600 // 60:02d}m"
+
+
+def rel(t: datetime | None) -> str:
+    return f"{secs((datetime.now(timezone.utc) - t).total_seconds())} ago" if t else "-"
+
+
+def state(status: str, conclusion: str) -> tuple[str, str, str]:
+    """(icon, style, word) for a run, job or step."""
+    if status in ("in_progress",):
+        return "●", "bold yellow", "running"
+    if status in ("queued", "pending", "waiting", "requested"):
+        return "○", "cyan", status
+    icon, style = ICON.get(conclusion, ("?", "white"))
+    return icon, style, conclusion or status
+
+
+def gh(*args: str) -> str:
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=30)
+    if r.returncode:
+        sys.exit(f"gh {' '.join(args[:2])} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[:300]}")
+    return r.stdout
+
+
+def failed_log(repo: str, rid: str) -> list[str]:
+    out = ANSI.sub("", gh("run", "view", rid, "-R", repo, "--log-failed")).replace("\r", "\n")
+    lines = [LOG_PREFIX.sub("", l).rstrip() for l in out.splitlines() if l.strip()]
+    return lines[-LOG_LINES:]
+
+
+def fetch(repo: str, rid: str) -> dict:
+    run = json.loads(gh("run", "view", rid, "-R", repo, "--json", FIELDS))
+    finished = run["status"] == "completed"
+    bad = run["conclusion"] in ("failure", "timed_out") or any(j.get("conclusion") == "failure" for j in run["jobs"])
+    bundle = {"fetched": time.time(), "finished": finished, "run": run, "log": failed_log(repo, rid) if bad else []}
+    CACHE.mkdir(parents=True, exist_ok=True)
+    tmp = CACHE / f".{rid}.{os.getpid()}"
+    tmp.write_text(json.dumps(bundle))
+    tmp.replace(CACHE / f"{rid}.json")
+    return bundle
+
+
+def load(repo: str, rid: str, force: bool) -> dict:
+    p = CACHE / f"{rid}.json"
+    if p.exists() and not force:
+        b = json.loads(p.read_text())
+        if b["finished"] or time.time() - b["fetched"] < FRESH_SECS:
+            return b
+    return fetch(repo, rid)
+
+
+def step_line(s: dict) -> Text:
+    icon, style, _ = state(s["status"], s["conclusion"])
+    a, b = when(s.get("startedAt")), when(s.get("completedAt"))
+    dur = secs(((b or datetime.now(timezone.utc)) - a).total_seconds()) if a and (b or s["status"] == "in_progress") else ""
+    dim = s["conclusion"] == "skipped"
+    t = Text.assemble((f"{icon} ", style), (s["name"], "dim" if dim else "bold yellow" if s["status"] == "in_progress" else ""),
+                      (f"  {dur}", "bold yellow" if s["status"] == "in_progress" else "dim"))
+    return t
+
+
+def job_node(tree: Tree, j: dict) -> None:
+    icon, style, _ = state(j["status"], j["conclusion"])
+    a, b = when(j.get("startedAt")), when(j.get("completedAt"))
+    dur = secs(((b or datetime.now(timezone.utc)) - a).total_seconds()) if a else ""
+    node = tree.add(Text.assemble((f"{icon} ", style), (j["name"], "bold"), (f"  {dur}", "dim")))
+    for s in (j.get("steps") or [])[:40]:
+        node.add(step_line(s))
+
+
+def header(run: dict, agent: bool) -> Panel:
+    icon, style, word = state(run["status"], run["conclusion"])
+    start, end = when(run.get("startedAt") or run.get("createdAt")), when(run.get("updatedAt"))
+    dur = secs(((end if run["status"] == "completed" else datetime.now(timezone.utc)) - start).total_seconds()) if start and end else "-"
+    g = Table.grid(padding=(0, 2))
+    g.add_column(style="dim", no_wrap=True)
+    g.add_column(overflow="fold")
+    g.add_row("status", Text(f"{icon} {word}", style))
+    g.add_row("branch", f"{run['headBranch']} @ {run['headSha'][:7]}")
+    g.add_row("event", run["event"])
+    g.add_row("started", rel(start))
+    g.add_row("duration", dur + ("  (so far)" if run["status"] != "completed" else ""))
+    g.add_row("url", Text(run["url"], "blue underline"))
+    if agent:
+        g.add_row("", Text("enter: see the agent's session", "cyan"))
+    return Panel(g, title=Text.assemble((run["name"], "bold magenta"), "  ", (run["displayTitle"], "bold")),
+                 title_align="left", border_style=style.replace("bold ", ""))
+
+
+def log_panel(lines: list[str]) -> Panel:
+    body = Text("\n").join(Text(l[:300], "red" if BAD.search(l) else "grey62") for l in lines)
+    return Panel(body, title=f"failed step log (last {len(lines)} lines)", title_align="left", border_style="red")
+
+
+def render(b: dict, width: int) -> None:
+    run = b["run"]
+    con = Console(force_terminal=True, width=width, highlight=False)
+    con.print(header(run, run["name"] == "Claude agent"))
+    tree = Tree(Text("jobs", "dim"), guide_style="grey35")
+    for j in run["jobs"]:
+        job_node(tree, j)
+    con.print(tree if run["jobs"] else Text("(no jobs yet)", "dim"))
+    if b["log"]:
+        con.print(log_panel(b["log"]))
+
+
+def main(run_id: str, fetch_only: bool = typer.Option(False, "--fetch", help="only refresh the cache")):
+    repo = os.environ.get("AGENTS_REPO")
+    if not repo:
+        sys.exit("FAIL: AGENTS_REPO is not set (see ~/.config/agents/env)")
+    b = load(repo, run_id, force=fetch_only)
+    if not fetch_only:
+        render(b, int(os.environ.get("FZF_PREVIEW_COLUMNS") or os.environ.get("COLUMNS") or 100))
+
+
+if __name__ == "__main__":
+    typer.run(main)

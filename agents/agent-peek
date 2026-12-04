@@ -1,0 +1,35 @@
+#!/bin/zsh
+# agent-peek <issue> [N] [--follow]
+# Show what a cloud agent is doing: its session as of the last checkpoint
+# (agent-ckpt/issue-N/run-<id>, pushed every 2 min by claude-agent.yml).
+# N = number of recent session entries to show (default 40). --follow re-reads every 2 min.
+set -u
+[[ -r ~/.config/agents/env ]] && source ~/.config/agents/env
+repo=${AGENTS_GITDIR:?set AGENTS_GITDIR (a local clone) in ~/.config/agents/env}
+(( $# >= 1 )) || { print -u2 "usage: agent-peek <issue> [N] [--follow]"; exit 2 }
+issue=$1; n=40; follow=0
+for a in ${@:2}; do [[ $a == --follow ]] && follow=1 || n=$a; done
+
+peek() {
+  local ref
+  # AGENT_PEEK_LOCAL=1: use the checkpoint already fetched (by `agents`), no network
+  if [[ ${AGENT_PEEK_LOCAL:-0} == 1 ]] && git -C $repo rev-parse -q --verify refs/remotes/peek/${issue} >/dev/null; then
+    ref=$(git -C $repo log -1 --format=%s refs/remotes/peek/${issue} 2>/dev/null); ref="(prefetched)"
+  else
+  ref=$(git -C $repo ls-remote origin "refs/heads/agent-ckpt/issue-${issue}/*" \
+        | awk '{print $2}' | sort -t- -k4 -n | tail -1)
+  [[ -n $ref ]] || { print -u2 "FAIL: no checkpoint for issue $issue (agent-ckpt/issue-${issue}/*)"; return 1 }
+  git -C $repo fetch -q origin "+${ref}:refs/remotes/peek/${issue}" \
+    || { print -u2 "FAIL: fetch ${ref}"; return 1 }
+  fi
+  local commit_time
+  commit_time=$(git -C $repo log -1 --format=%cr refs/remotes/peek/${issue})
+  git -C $repo show "refs/remotes/peek/${issue}:.agent-checkpoint/session.jsonl" \
+  | agent-render --n $n --header " #$issue · checkpoint $commit_time "
+}
+
+if (( follow )); then
+  while true; do clear; COLUMNS=$(tput cols) peek; sleep 120; done
+else
+  peek
+fi

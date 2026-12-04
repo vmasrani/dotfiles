@@ -103,7 +103,7 @@ After each subtask completes (NO full suite here — one full run per plan, at t
 3. Continue to the next subtask
 
 After all subtasks complete:
-1. Run `just test` ONCE (or, when an integration branch `pre-dev*` exists, merge into it and let the orchestrator run the wave's single gate) -- all tests should pass (green phase)
+1. Run the tests related to the change ONCE, plus the repo's compile-and-lint check -- all should pass (green phase). In a repo with a per-PR cloud gate, do not run the full suite yourself: open the PR and let its `pr-gate` check run it; in a repo without one, run `just test` once
 2. If failures remain, launch a focused fix subagent with `just test-verbose` output
 3. Run `just test-cov` to check coverage
 4. Launch the `structural-completeness-reviewer` agent for a final review

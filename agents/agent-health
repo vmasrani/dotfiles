@@ -1,0 +1,113 @@
+#!/usr/bin/env zsh
+# agent-health — spot "Claude agent" runs whose runner has died (spot reclaim)
+# before GitHub notices, and print (or run) the resume command for each.
+#
+#   agent-health                 one snapshot; exits 1 if any run is dead
+#   agent-health --watch [secs]  refresh every secs (default 60)
+#   agent-health --restart       cancel each dead run and resume it from its checkpoint
+#
+# Env: AGENTS_REPO (from ~/.config/agents/env, kept out of these public dotfiles) — the repo that hosts the workflow.
+set -euo pipefail
+
+[[ -r ~/.config/agents/env ]] && source ~/.config/agents/env
+REPO=${AGENTS_REPO:?set AGENTS_REPO in ~/.config/agents/env}
+WF=claude-agent.yml
+WATCH=0
+INTERVAL=60
+RESTART=0
+
+die() { gum style --foreground 196 "agent-health: $*" >&2; exit 2; }
+
+while (( $# )); do
+  case $1 in
+    --watch) WATCH=1; [[ ${2:-} =~ ^[0-9]+$ ]] && { INTERVAL=$2; shift; } ;;
+    --restart) RESTART=1 ;;
+    -h|--help) sed -n '2,9p' $0 | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown argument '$1' (see --help)" ;;
+  esac
+  shift
+done
+(( WATCH && RESTART )) && die "--watch and --restart can't be combined; run --restart on its own"
+for bin in gh jq gum; do command -v $bin >/dev/null || die "'$bin' not found on PATH"; done
+
+# One JSON row per in-progress agent run: {run, repo, issue, runner, state, age_min}.
+snapshot() {
+  local runners runs jobs
+  runners=$(gh api --paginate "repos/$REPO/actions/runners?per_page=100" \
+    --jq '.runners[] | {key: .name, value: .status}' | jq -s 'from_entries')
+  runs=$(gh run list -R $REPO --workflow $WF --status in_progress --limit 200 \
+    --json databaseId,displayTitle)
+  jobs=$(jq -r '.[].databaseId' <<<$runs \
+    | xargs -P 8 -I{} gh api "repos/$REPO/actions/runs/{}/jobs" \
+        --jq '.jobs[] | select(.status == "in_progress") | {run_id, runner: .runner_name, started_at}' \
+    | jq -s '.')
+  jq -n --argjson runners $runners --argjson runs $runs --argjson jobs $jobs '
+    ($jobs | map({key: (.run_id | tostring), value: .}) | from_entries) as $byrun
+    | $runs | map(
+        $byrun[.databaseId | tostring] as $j
+        | (.displayTitle | (capture("^#(?<issue>[0-9]+) .* · (?<repo>\\S+)$") // capture("^agent (?<repo>\\S+) #(?<issue>[0-9]+)$"))) as $t
+        | {run: .databaseId, repo: $t.repo, issue: $t.issue,
+           runner: ($j.runner // "-"),
+           age_min: (if $j then ((now - ($j.started_at | fromdate)) / 60 | floor) else null end),
+           state: (if $j == null or ($j.runner // "") == "" then "waiting"
+                   elif $runners[$j.runner] == "online" then "ok"
+                   elif $runners[$j.runner] == null then "DEAD: runner gone"
+                   else "DEAD: runner offline" end)})
+    | sort_by([(.state == "ok"), (.issue | tonumber)])'
+}
+
+queued_count() {
+  gh run list -R $REPO --workflow $WF --status queued --limit 200 --json databaseId --jq length
+}
+
+resume_cmd() {  # run repo issue
+  print -r -- "gh workflow run $WF -R $REPO -f repo=$2 -f issue=$3 -f resume_run=$1"
+}
+
+render() {  # rows-json
+  local rows=$1 dead
+  gum style --bold "Claude agent runs — $REPO — $(date '+%H:%M:%S')"
+  print -r -- "$(jq length <<<$rows) in progress, $(queued_count) queued"
+  jq -r '(["run","issue","runner","min","state"] | @tsv),
+         (.[] | [.run, "#\(.issue)", .runner, (.age_min // "-"), .state] | @tsv)' <<<$rows \
+    | gum table --print --separator=$'\t' --border rounded
+  dead=$(jq -c '[.[] | select(.state | startswith("DEAD"))]' <<<$rows)
+  if [[ $(jq length <<<$dead) == 0 ]]; then
+    gum style --foreground 42 "No dead runs."
+    return 0
+  fi
+  gum style --foreground 196 --bold "$(jq length <<<$dead) dead run(s). Resume each with:"
+  jq -r '.[] | "\(.run)\t\(.repo)\t\(.issue)"' <<<$dead | while IFS=$'\t' read -r run repo issue; do
+    print -r -- "  $(resume_cmd $run $repo $issue)"
+  done
+  gum style --faint "Resume uses the workflow's default effort/base/brief; add -f effort=… / -f brief=… if the original run set them."
+  return 1
+}
+
+restart_dead() {  # rows-json
+  local dead=$(jq -c '[.[] | select(.state | startswith("DEAD"))]' <<<$1)
+  [[ $(jq length <<<$dead) == 0 ]] && { gum style --foreground 42 "No dead runs to restart."; return 0; }
+  gum confirm "Cancel and resume $(jq length <<<$dead) dead run(s) with default effort/base/brief?" || return 1
+  jq -r '.[] | "\(.run)\t\(.repo)\t\(.issue)"' <<<$dead | while IFS=$'\t' read -r run repo issue; do
+    gh run cancel $run -R $REPO
+    gh workflow run $WF -R $REPO -f repo=$repo -f issue=$issue -f resume_run=$run
+    gum style --foreground 42 "#$issue: cancelled run $run, resume dispatched"
+  done
+}
+
+if (( WATCH )); then
+  while true; do
+    rows=$(snapshot)
+    clear
+    render $rows || true
+    gum style --faint "refreshing every ${INTERVAL}s — ctrl-c to stop"
+    sleep $INTERVAL
+  done
+fi
+
+rows=$(snapshot)
+if (( RESTART )); then
+  render $rows || restart_dead $rows
+else
+  render $rows
+fi

@@ -51,7 +51,6 @@ FAILURE POSTURE
 import json
 import re
 import shlex
-import subprocess
 import sys
 from pathlib import Path
 
@@ -73,9 +72,7 @@ QUEUE_CMDS = {"queue", "testq"}
 # -- which is also the old "check waits behind a suite" concern, solved without
 # leaving builds unqueued.
 #
-# Two KINDS, because the pre-dev integration guard below only forbids workers
-# from running TESTS/GATES off the integration branch -- workers still build on
-# their own branches (queued):
+# Each heavy command is classified as one of two kinds, "build" or "test":
 #   "build" -- compiles, runs nothing: cargo build|check|clippy|install|doc|
 #              rustc|run, `cargo test|nextest run --no-run`, `cargo test --list`,
 #              `cargo nextest list|archive` (these compile the test binaries),
@@ -99,8 +96,6 @@ JUST_TEST_RE = re.compile(r"\A(?:test|bench|ci-fast|ci-deep)[a-z0-9-]*\Z")
 JUST_BUILD_RE = re.compile(
     r"\A(?:(?:build|install|lint|check|clippy|fastdev)[a-z0-9-]*|[a-z0-9-]*-release)\Z"
 )
-
-ALL_KINDS = ("build", "test")
 
 
 def _classify_cargo(tokens, i):
@@ -148,10 +143,10 @@ def _classify_at(tokens, i):
     return None
 
 
-def _heavy_at(tokens, i, kinds=ALL_KINDS):
-    """Name the heavy command of one of `kinds` starting at index `i`, or None."""
+def _heavy_at(tokens, i):
+    """Name the heavy command starting at index `i`, or None."""
     hit = _classify_at(tokens, i)
-    return hit[0] if hit and hit[1] in kinds else None
+    return hit[0] if hit else None
 
 
 def inspect(command):
@@ -171,90 +166,6 @@ def inspect(command):
             continue
         offender = offender or _heavy_at(tokens, i)
     return offender, queued_somewhere
-
-
-def _heavy_ignoring_queue(tokens):
-    """Like inspect(), but treats a `queue`/`testq` prefix as transparent and
-    counts only TEST/GATE commands (kind "test"), never builds.
-
-    Used only by the pre-dev concurrent-work guard below, where even a
-    correctly queued test/gate must be denied off the `pre-dev` branch --
-    the queue's job is scheduling, not exemption from "workers never run
-    gates". Workers still build on their own branches (queued), so builds are
-    deliberately invisible here.
-    """
-    for _sep, head in command_heads(tokens):
-        i = skip_env_assigns(tokens, head)
-        if i >= len(tokens):
-            continue
-        if tokens[i] in QUEUE_CMDS:
-            i = skip_env_assigns(tokens, i + 1)
-            if i >= len(tokens):
-                continue
-        offender = _heavy_at(tokens, i, kinds=("test",))
-        if offender:
-            return offender
-    return None
-
-
-def _git(cwd, *args, timeout=5):
-    """`git -C cwd <args>` stdout, or None on any failure -- no git, no repo,
-    and a missing ref are all a legitimate absence, not something to raise."""
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(cwd), *args],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return proc.stdout.strip() if proc.returncode == 0 else None
-
-
-_PRE_DEV_RE = re.compile(r"pre-dev\d*")
-
-
-def _pre_dev_branches(cwd):
-    """Local branches matching `^pre-dev[0-9]*$` -- CLAUDE.md's numbered
-    concurrent-wave integration branches (`pre-dev`, `pre-dev2`, `pre-dev3`,
-    ...), each with the same rules. Empty when there are none, no git, or not
-    a repo -- a legitimate absence, not something to raise (fail open)."""
-    out = _git(cwd, "for-each-ref", "--format=%(refname:short)", "refs/heads/")
-    if out is None:
-        return []
-    return sorted(name for name in out.splitlines() if _PRE_DEV_RE.fullmatch(name))
-
-
-def pre_dev_offender(tokens, cwd):
-    """Concurrent work = pre-dev integration (CLAUDE.md): while any local
-    branch matching `^pre-dev[0-9]*$` exists, heavy gates run ONCE, from that
-    integration branch itself, by the orchestrator -- a worker's own `queue`
-    prefix is not an exemption. Returns (offending command name, the
-    integration branches that exist), or None when the rule does not apply
-    here (no cwd, no git, not a repo, no such branch, or already on one)."""
-    if not cwd:
-        return None
-    branches = _pre_dev_branches(cwd)
-    if not branches:
-        return None
-    branch = _git(cwd, "rev-parse", "--abbrev-ref", "HEAD")
-    if branch is None or _PRE_DEV_RE.fullmatch(branch):
-        return None
-    offender = _heavy_ignoring_queue(tokens)
-    return (offender, branches) if offender else None
-
-
-def reason_pre_dev(offender, branches):
-    names = ", ".join(branches)
-    return (
-        f"pre-dev integration is active ({names}): workers never run gates. `{offender}` is "
-        f"denied here even though it looks queued -- `queue` schedules, it does not exempt.\n\n"
-        f"Merge into the integration branch and let the orchestrator run the single "
-        f"`{offender}` from its worktree -- never from a worker branch. Concurrent waves may "
-        f"be numbered (pre-dev, pre-dev2, ...), each with the same rules. See CLAUDE.md: "
-        f'"Concurrent work = pre-dev integration".'
-    )
 
 
 # Strip the misplaced prefix (and any env assignments before it) so the
@@ -299,30 +210,6 @@ def main():
         sys.exit(0)
 
     offender, queued_somewhere = inspect(command)
-
-    # Concurrent-work guard runs even when the command above came back clean
-    # because it was correctly queued -- pre-dev's "workers never run gates"
-    # is not something a queue prefix can opt out of.
-    try:
-        tokens = tokenize(command)
-    except ValueError:
-        tokens = None
-    if tokens is not None:
-        pd_result = pre_dev_offender(tokens, data.get("cwd"))
-        if pd_result:
-            pd_offender, pd_branches = pd_result
-            print(
-                json.dumps(
-                    {
-                        "hookSpecificOutput": {
-                            "hookEventName": "PreToolUse",
-                            "permissionDecision": "deny",
-                            "permissionDecisionReason": reason_pre_dev(pd_offender, pd_branches),
-                        }
-                    }
-                )
-            )
-            sys.exit(0)
 
     if not offender:
         sys.exit(0)

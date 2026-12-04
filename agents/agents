@@ -1,0 +1,349 @@
+#!/usr/bin/env zsh
+# agents — fzf browser over agents and GitHub Actions runs, in the style of ~/dotfiles/tools/rfz.
+#   two views (ctrl-t switches):
+#     1. agents  — ONE list from three sources, each row starting with a coloured marker:
+#                    GH     cloud agents (claude-agent.yml runs); preview = last checkpoint (agent-peek)
+#                    LOCAL  Claude Code sessions + subagents on this machine changed recently; preview = rendered transcript
+#                    SKY    SkyPilot test boxes (t-<name>-<sha8>); preview = tail of the run's log
+#     2. actions — every run of every workflow, aligned, newest first (board-sync + skipped hidden); preview = actions-render
+#   enter: follow live (GH: checkpoint · LOCAL: re-render every 5 s · SKY: less +F · actions: agent session or log)
+#   ctrl-o: open on GitHub · ctrl-r: refresh now · ctrl-a: agents incl. finished · ctrl-s: source filter
+#   ctrl-n: actions incl. board-sync/skipped
+# Speed: the list is drawn from a cache at once; a background loop refreshes the three sources in parallel
+# (agent-sources local/sky, two gh calls), prefetches checkpoints in ONE git fetch and the top runs' preview
+# data, then pushes the new list into fzf (--listen). Previews read local data only (no network) when cached.
+# A source that fails shows a red error row; it never silently disappears.
+set -u
+export LC_ALL=en_US.UTF-8   # cut/sed/awk must treat the status glyphs as characters
+# Settings live outside these public dotfiles: ~/.config/agents/env sets
+#   AGENTS_REPO=owner/name       the GitHub repo whose workflow runs are listed
+#   AGENTS_GITDIR=/path/to/clone a local clone of it (checkpoints are fetched into refs/remotes/peek/*)
+#   AGENTS_SKY_LOGDIR=/path      where test-run logs <name>-<sha8>-sky.log live
+#   AGENTS_LOCAL_WINDOW_MIN=15   (optional) how recently a local session must have changed to be listed
+set -a; [[ -r ~/.config/agents/env ]] && source ~/.config/agents/env; set +a
+[[ -n ${AGENTS_REPO:-} && -n ${AGENTS_GITDIR:-} ]] || { print -u2 "FAIL: set AGENTS_REPO and AGENTS_GITDIR in ~/.config/agents/env"; exit 2 }
+REPO=$AGENTS_REPO GITDIR=$AGENTS_GITDIR
+C=~/.cache/agents; mkdir -p $C/runs
+self=${0:A}; here=${self:h}
+typeset -A MARK=(gh $'\e[34mGH   \e[0m' local $'\e[32mLOCAL\e[0m' sky $'\e[33mSKY  \e[0m')
+SRCS=(all GH LOCAL SKY)
+
+# ---------------------------------------------------------------- state (what the list shows)
+st() { local v; [[ -r $C/$1 ]] && v=$(<$C/$1); print -r -- ${v:-$2} }
+view=$(st view agents); fin=$(st fin 0); noise=$(st noise hide); src=$(st src all)
+setst() { print -r -- $2 > $C/$1 }
+prompt() {
+  if [[ $view == agents ]]; then
+    print -r -- "1. agents$([[ $fin == 1 ]] && print -n ' (+finished)')$([[ $src != all ]] && print -n " [$src]")> "
+  else
+    print -r -- "2. actions$([[ $noise == all ]] && print -n ' (all)' || print -n ' (board-sync/skipped hidden)')> "
+  fi
+}
+
+# ---------------------------------------------------------------- list rows
+# agents rows: sortkey hide id key status label   (sorted + split in merge; fzf sees id key status label)
+ansi_agents='
+  def amber: "\u001b[38;5;208m";
+  (.createdAt | fromdateiso8601) as $c0
+  | ($P[$m.i] // null) as $pr
+  | ($V[(($pr.n // 0) | tostring)] // "") as $rv
+  | (((($B[$m.i] // 0)) > $c0) and ($N[$m.i] == .databaseId) and ($pr.st != "MERGED")) as $blk
+  | (.status != "completed") as $run
+  | (.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure") as $failed
+  | (.conclusion == "cancelled") as $canc
+  | (if $pr == null then ""
+     elif $pr.st == "MERGED" then "merged"
+     elif $pr.st == "CLOSED" then "PR #\($pr.n) closed"
+     elif $pr.d then "PR #\($pr.n) draft" else "PR #\($pr.n) ready" end) as $prs
+  | (if $blk then "blocked" elif $run then "run" elif $failed then "failed" elif $canc then "cancelled"
+     elif $pr != null then (if $pr.st == "MERGED" then "merged" elif $pr.d then "draft" else "ready" end) else "done" end) as $cls
+  | ([(if $blk then "BLOCKED" else empty end), (if $failed then "failed" else empty end),
+      (if $canc then "cancelled" else empty end),
+      (if $prs != "" then $prs + (if $rv != "" then ", review: \($rv)" else "" end) else empty end)]
+     | (if length == 0 then [(if $run then "working" else "no PR" end)] else . end) | join(" · ")) as $stage
+  | ({"blocked": (amber + "!"), "run": "\u001b[33m●", "failed": "\u001b[31m✗", "cancelled": (amber + "⊘"),
+      "done": "\u001b[2;32m✓"}[$cls] // "\u001b[32m✓") as $glyph
+  | [((.updatedAt | fromdateiso8601) + (if $run or $blk then 10000000000 else 0 end)),
+     (if $run or $blk then 0 else 1 end),
+     "gh:\(.databaseId)", $m.i, ($glyph + "\u001b[0m"),
+     "\u001b[34mGH   \u001b[0m \u001b[1m#\($m.i)\u001b[0m  \($m.t)\(if ($m.r != "" and $m.r != $R) then "  \u001b[36m[\($m.r|split("/")[-1])]\u001b[0m" else "" end)  \u001b[90m\($stage)\u001b[0m",
+     $cls, $stage]
+  | @tsv'
+parse='(.displayTitle | (capture("^#(?<i>[0-9]+) (?<t>.*) · (?<r>\\S+)$")
+         // (capture("^agent (?<r>\\S+) #(?<i>[0-9]+)$") | .t = ($T[.r + "#" + .i] // ""))
+         // {i: "", t: "", r: ""})) as $m | select($m.i != "")'
+
+# actions rows: id key status label — aligned columns: workflow(14, stable colour) title(40) branch(20) age duration
+ansi_actions='
+  def rel: floor | if . < 90 then "\(.)s" elif . < 5400 then "\(./60|floor)m" elif . < 172800 then "\(./3600|floor)h" else "\(./86400|floor)d" end;
+  def pad($n): .[0:$n] as $s | $s + (" " * ([$n - ($s|length), 0] | max));
+  def lpad($n): (" " * ([$n - length, 0] | max)) + .;
+  def agent_title: capture("^#(?<i>[0-9]+) (?<t>.*) · (?<r>\\S+)$")
+    // (capture("^agent (?<r>\\S+) #(?<i>[0-9]+)$") | .t = ($T[.r + "#" + .i] // "")) // null;
+  def wf_color: ["\u001b[36m","\u001b[35m","\u001b[33m","\u001b[32m","\u001b[34m","\u001b[91m","\u001b[96m","\u001b[95m"] as $c
+    | $c[(explode | add) % ($c|length)];
+  (.displayTitle | agent_title) as $a
+  | (if .status == "in_progress" then "\u001b[33m●\u001b[0m"
+     elif (.status == "queued" or .status == "pending" or .status == "waiting" or .status == "requested") then "\u001b[36m○\u001b[0m"
+     elif .conclusion == "success" then "\u001b[32m✓\u001b[0m"
+     elif .conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure" then "\u001b[31m✗\u001b[0m"
+     elif .conclusion == "cancelled" then "\u001b[90m⊘\u001b[0m"
+     else "\u001b[90m-\u001b[0m" end) as $icon
+  | (if $a != null and .workflowName == "Claude agent" then "#\($a.i) \($a.t)" else .displayTitle end) as $title
+  | ((.createdAt | fromdateiso8601) as $c | (now - $c)) as $age
+  | (if .status == "completed" and (.startedAt|length) > 4 and (.updatedAt|length) > 4
+       then ((.updatedAt|fromdateiso8601) - (.startedAt|fromdateiso8601) | rel) else "" end) as $dur
+  | [.databaseId, (if $a != null and .workflowName == "Claude agent" then $a.i else "" end), $icon,
+     "\(.workflowName | wf_color)\(.workflowName | pad(14))\u001b[0m \($title | pad(40)) \u001b[90m\(.headBranch | pad(20)) \($age | rel | lpad(4))  \($dur)\u001b[0m"]
+  | @tsv'
+
+err_row() {  # <source> <reason>: a visible red row, sorted to the top; id <source>:err, key = the full reason
+  local reason=${2//$'\t'/ }; reason=${reason//$'\n'/ }
+  printf '20000000000\t0\t%s:err\t%s\t\e[31m✗\e[0m\t%s \e[31m%s failed: %s\e[0m\terr\t\n' $1 "$reason" $MARK[$1] ${(U)1} "$reason"
+}
+
+# what stage each agent is at: its PR (newest branch issue-<n>[-...]), the newest review verdict of open ready
+# PRs, and the time of the newest BLOCKED comment on its issue. Writes pr.json rev.json blk.json into $1.
+stage_data() {
+  local tmp=$1 n i
+  jq '[.[] | select(.headRefName | test("^issue-[0-9]+(-|$)"))
+        | {i: (.headRefName | capture("^issue-(?<i>[0-9]+)").i), n: .number, st: .state, d: .isDraft}]
+      | group_by(.i) | map({key: .[0].i, value: max_by(.n)}) | from_entries' $tmp/prs.json > $tmp/pr.json
+  for n in $(jq -r 'to_entries[] | select(.value.st == "OPEN" and (.value.d | not)) | .value.n' $tmp/pr.json); do
+    ( gh pr view $n -R $REPO --json reviews | jq -c --arg n $n '{($n): (((.reviews | last | .body) // "") | split("\n")[0] | ascii_downcase
+        | [capture("verdict: *(?<v>[a-z ]+[a-z])").v] | first // "")}' > $tmp/rev.$n ) &
+  done
+  # the newest run of each issue (an old run of a since-resumed issue is not "blocked")
+  jq '[.[] | {i: (.displayTitle | (capture("^#(?<i>[0-9]+) ") // capture("^agent \\S+ #(?<i>[0-9]+)$") // {i: ""}).i), id: .databaseId}]
+      | group_by(.i) | map({key: .[0].i, value: (map(.id) | max)}) | from_entries' $tmp/agents.json > $tmp/newest.json
+  # issues worth checking: every running run's, plus the newest 12 finished runs'. Finished ones are rechecked every 10 min.
+  mkdir -p $C/blk
+  local issues=($(jq -r '.[] | .displayTitle | (capture("^#(?<i>[0-9]+) ") // capture("^agent \\S+ #(?<i>[0-9]+)$") // empty) | .i' $tmp/agents.json | awk '!s[$0]++' | head -40))
+  local running=" $(jq -r '.[] | select(.status != "completed") | .displayTitle | (capture("^#(?<i>[0-9]+) ") // capture("^agent \\S+ #(?<i>[0-9]+)$") // empty) | .i' $tmp/agents.json | tr '\n' ' ') "
+  for i in $issues; do
+    [[ $running == *" $i "* || ! -e $C/blk/$i || -n $(find $C/blk/$i -mmin +10 2>/dev/null) ]] || continue
+    ( gh issue view $i -R $REPO --json comments --jq '[.comments[] | select(.body | test("BLOCKED:")) | .createdAt | fromdateiso8601] | (max // 0)' > $tmp/blk.$i 2>/dev/null \
+        && mv $tmp/blk.$i $C/blk/$i ) &
+  done
+  wait
+  print -r -- '{}' > $tmp/rev.0; jq -s 'add' $tmp/rev.<->(N) > $tmp/rev.json
+  local f; for f in $C/blk/*(N); do print -r -- "{\"${f:t}\": $(<$f)}"; done | jq -s 'add // {}' > $tmp/blk.json
+}
+
+refresh_gh() {
+  local tmp=$(mktemp -d $C/tmp.gh.XXXX)
+  gh run list -R $REPO --workflow claude-agent.yml --limit 60 \
+    --json databaseId,displayTitle,status,conclusion,createdAt,updatedAt > $tmp/agents.json 2>$tmp/e1 &
+  gh pr list -R $REPO --state all --limit 200 \
+    --json number,headRefName,isDraft,state > $tmp/prs.json 2>$tmp/e3 &
+  gh run list -R $REPO --limit 100 \
+    --json databaseId,workflowName,displayTitle,status,conclusion,createdAt,startedAt,updatedAt,headBranch > $tmp/actions.json 2>$tmp/e2 &
+  wait
+  if [[ ! -s $tmp/agents.json || ! -s $tmp/actions.json || ! -s $tmp/prs.json ]]; then
+    local why="gh run/pr list: $(cat $tmp/e1 $tmp/e2 $tmp/e3 | head -c 200)"
+    err_row gh "$why" > $C/gh.tsv
+    err_row gh "$why" | cut -f3- > $C/actions.tsv; cp $C/actions.tsv $C/actions-all.tsv
+    rm -rf $tmp; return 1
+  fi
+  # titles of runs named the old way ("agent <repo> #<n>"): fetched once per issue, cached forever
+  [[ -s $C/titles.json ]] || print '{}' > $C/titles.json
+  local missing=($(jq -r --slurpfile T $C/titles.json '.[] | .displayTitle
+      | capture("^agent (?<r>\\S+) #(?<i>[0-9]+)$")? | "\(.r)#\(.i)" | select($T[0][.] == null)' $tmp/agents.json | sort -u))
+  if (( ${#missing} )); then
+    for k in $missing; do
+      ( print -r -- "{\"$k\": $(gh issue view ${k#*\#} -R ${k%\#*} --json title --jq .title | jq -R .)}" > $tmp/t.${k//[^0-9a-z]/_} ) &
+    done; wait
+    jq -s add $C/titles.json $tmp/t.* > $tmp/titles.json && mv $tmp/titles.json $C/titles.json
+  fi
+  local T=$(cat $C/titles.json)
+  stage_data $tmp
+  jq -r --argjson T "$T" --arg R "$REPO" --slurpfile P $tmp/pr.json --slurpfile V $tmp/rev.json --slurpfile B $tmp/blk.json --slurpfile N $tmp/newest.json \
+    "\$P[0] as \$P | \$V[0] as \$V | \$B[0] as \$B | \$N[0] as \$N | .[] | $parse | $ansi_agents" $tmp/agents.json > $tmp/gh.tsv
+  jq -r --argjson T "$T" "[.[] | select(.databaseId != null)] | .[] | $ansi_actions" $tmp/actions.json > $tmp/actions-all.tsv
+  jq -r --argjson T "$T" "[.[] | select(.workflowName != \"board-sync\" and .conclusion != \"skipped\")] | .[] | $ansi_actions" $tmp/actions.json > $tmp/actions.tsv
+  mv $tmp/gh.tsv $C/gh.tsv; mv $tmp/actions.tsv $tmp/actions-all.tsv $C/; rm -rf $tmp
+}
+
+refresh_src() {  # <local|sky>: rows from agent-sources, or a red error row naming the reason
+  local tmp=$(mktemp $C/tmp.$1.XXXX) err=$(mktemp $C/tmp.$1e.XXXX)
+  if $here/agent-sources $1 > $tmp 2> $err; then mv $tmp $C/$1.tsv
+  else err_row $1 "$(rg -v '^\s*$' $err | tail -1)" > $C/$1.tsv; rm -f $tmp; fi
+  rm -f $err
+}
+
+merge() {  # one sorted list: running first, then newest; the second file drops rows that need "show finished"
+  local m=$(mktemp $C/tmp.merge.XXXX)
+  LC_ALL=C sort -t$'\t' -k1,1nr -s $C/gh.tsv $C/local.tsv $C/sky.tsv > $m
+  cut -f3- $m > $C/agents-all.tsv.new
+  awk -F'\t' '$2 == 0' $m | cut -f3- > $C/agents.tsv.new
+  mv $C/agents.tsv.new $C/agents.tsv; mv $C/agents-all.tsv.new $C/agents-all.tsv; rm -f $m
+  write_bar
+}
+
+# the totals line above the list; the feeder pushes it with transform-header. Counts are per issue (GH) so a
+# re-run of one issue is not counted twice (its first row, running first then newest, decides). glyphs: ● running  ✓ PR ready  ✗ failed  ! blocked
+write_bar() {
+  local gh sky loc
+  gh=$(awk -F'\t' '$1 ~ /^gh:/ && $5 != "err" && !seen[$2]++ { n[$5]++; if ($6 ~ /PR #[0-9]+ ready/) n["ready"]++ }
+        END { printf "%d %d %d %d", n["run"], n["ready"], n["failed"], n["blocked"] }' $C/agents-all.tsv)
+  sky=$(awk -F'\t' '$1 ~ /^sky:/ {n++} END {print n+0}' $C/agents.tsv)
+  loc=$(awk -F'\t' '$1 ~ /^local:/ && $5 == "run" {n++} END {print n+0}' $C/agents.tsv)
+  local g=(${=gh})
+  print -r -- $'\e[33m●\e[0m '"${g[1]} running  "$'\e[32m✓\e[0m '"${g[2]} PR ready  "$'\e[31m✗\e[0m '"${g[3]} failed  "$'\e[38;5;208m!\e[0m '"${g[4]} blocked  "$'\e[33mSKY\e[0m '"$sky up  "$'\e[32mLOCAL\e[0m '"$loc active"$'   \e[90mupdated '"$(date +%H:%M)"$'\e[0m' > $C/bar.txt
+}
+
+# one ls-remote + one fetch for every running agent's latest checkpoint
+prefetch() {
+  local issues=($(awk -F'\t' '$2 == 0 {print $4}' $C/gh.tsv | sort -u))
+  (( ${#issues} )) || return 0
+  local specs=() ref
+  local refs=$(git -C $GITDIR ls-remote origin 'refs/heads/agent-ckpt/*' | awk '{print $2}')
+  for i in $issues; do
+    ref=$(print -r -- $refs | rg "^refs/heads/agent-ckpt/issue-$i/run-" | sort -t- -k4 -n | tail -1)
+    [[ -n $ref ]] && specs+=("+${ref}:refs/remotes/peek/$i")
+  done
+  (( ${#specs} )) && git -C $GITDIR fetch -q origin $specs 2>/dev/null
+  return 0
+}
+
+# the top visible runs' preview data (jobs, failed log), so moving through the list never waits on gh
+prefetch_actions() {
+  [[ -s $C/actions.tsv ]] && ! rg -q '^gh:err' $C/actions.tsv || return 0
+  head -15 $C/actions.tsv | cut -f1 | xargs -P 8 -I{} $here/actions-render {} --fetch >/dev/null 2>&1
+  return 0
+}
+
+refresh() {  # the three sources in parallel
+  refresh_gh & refresh_src local & refresh_src sky & wait
+  merge; prefetch; prefetch_actions
+  return 0
+}
+
+# background: refresh, push the new list into fzf, repeat every 45 s; stops when fzf is gone
+feeder() {
+  local port=$1 ok k
+  while true; do
+    refresh
+    ok=0
+    for k in {1..100}; do
+      curl -fs -XPOST "localhost:$port" -d "reload-sync($self --cat)+transform-header($self --bar)+transform-preview-label($self --label {5} {6} {4})" && { ok=1; break }
+      [[ -e $C/done.$port ]] && return 0
+      sleep 0.1
+    done
+    (( ok )) || return 0
+    sleep 45
+  done
+}
+
+badge() {  # <class> <stage>: the big status badge on the preview's first line
+  local c=$1 col label g
+  case $c in
+    run|building|testing|init) col=178 label=RUNNING g='●' ;;
+    ready) col=71 label='PR READY' g='✓' ;;   draft) col=71 label='PR DRAFT' g='✓' ;;
+    merged) col=71 label=MERGED g='✓' ;;      passed) col=71 label=PASSED g='✓' ;;
+    done) col=65 label=FINISHED g='✓' ;;      failed) col=167 label=FAILED g='✗' ;;
+    blocked) col=208 label=BLOCKED g='!' ;;   cancelled) col=208 label=CANCELLED g='⊘' ;;
+    idle|stopped) col=240 label=${(U)c} g='○' ;;  err) col=167 label=ERROR g='✗' ;;
+    *) return 0 ;;
+  esac
+  print -r -- $'\e[1;38;5;16;48;5;'$col'm '$g' '$label$' \e[0m  \e[1m'${2:-}$'\e[0m'
+}
+
+sky_clean() { tr '\r' '\n' | LC_ALL=C sed -E $'s/\x1b\\[[0-9;?]*[ -\\/]*[@-~]//g; s/^\\([^)]*, pid=[0-9]+\\) //' }
+
+case ${1:-} in
+  --refresh) refresh; exit ;;
+  --cat)  # the list for the current state
+    if [[ $view == agents ]]; then f=$C/agents$([[ $fin == 1 ]] && print -n -- -all).tsv
+    else f=$C/actions$([[ $noise == all ]] && print -n -- -all).tsv; fi
+    [[ -e $f ]] || { print -r -- $'\t\t…\tloading (first run fetches from GitHub, SkyPilot and the local sessions)'; exit }
+    if [[ $view == agents && $src != all ]]; then out=$(awk -F'\t' -v p="${src:l}:" 'index($1, p) == 1' $f); else out=$(<$f); fi
+    [[ -n $out ]] && print -r -- $out || print -r -- $'\t\t\033[90m∅\033[0m\t\033[90mnothing to show'"${src:+ for $src}"$'\033[0m'
+    exit ;;
+  --prompt) prompt; exit ;;
+  --label)   # <class> <stage> <title or row label>: the preview border's label, the status in colour
+    if [[ -n ${2:-} ]]; then print -r -- " $(badge $2 ${3:-}) "; else print -r -- " ${4:-} "; fi
+    exit ;;
+  --bar) [[ -r $C/bar.txt ]] && cat $C/bar.txt || print -r -- $'\e[90mloading\e[0m'; exit ;;
+  --act)  # a key's effect on the state; prints the fzf actions that redraw
+    case $2 in
+      ctrl-a) [[ $view == agents ]] && setst fin $(( 1 - fin )) ;;
+      ctrl-n) [[ $view == actions ]] && { [[ $noise == all ]] && setst noise hide || setst noise all } ;;
+      ctrl-s) if [[ $view == agents ]]; then
+                i=${SRCS[(i)$src]}; setst src ${SRCS[$(( i % ${#SRCS} + 1 ))]}
+              fi ;;
+      ctrl-t) [[ $view == agents ]] && setst view actions || setst view agents ;;
+    esac
+    view=$(st view agents); fin=$(st fin 0); noise=$(st noise hide); src=$(st src all)
+    print -r -- "change-prompt($(prompt))+reload-sync($self --cat)+transform-header($self --bar)+change-preview-label( )+change-preview-window($([[ $view == agents ]] && print follow || print nofollow))"
+    exit ;;
+  --preview)   # <id> <key> <class> <stage>
+    id=${2:-}; key=${3:-}; cls=${4:-}; stage=${5:-}
+    [[ -n $id ]] || exit 0
+    case $id in
+      *:err) print -r -- $'\e[31m'"$key"$'\e[0m'; exit ;;
+      gh:*) [[ -n $key ]] || exit 0
+        badge $cls $stage
+        AGENT_PEEK_LOCAL=1 exec agent-peek $key 80 ;;
+      local:*)
+        f=${id#local:}
+        [[ -r $f ]] || { print "session file is gone: $f"; exit }
+        badge $cls $stage
+        tail -n 4000 $f | rg -N --no-filename '"type":"(user|assistant)"' | agent-render --n 80 --header "$key"
+        exit ;;
+      sky:*)
+        [[ -r $key ]] || { print "no log yet: $key"; exit }
+        badge $cls $stage
+        sum=$(tail -n 3000 $key | sky_clean | rg 'Summary \[|job-wall=.*exit=' | tail -1)
+        [[ -n $sum ]] && print -r -- $'\e[1m'"$sum"$'\e[0m'$'\n'
+        tail -n 60 $key | sky_clean | tail -n 60
+        exit ;;
+      *) exec $here/actions-render $id ;;   # a workflow run (actions view)
+    esac ;;
+  --enter)
+    id=${2:-}; key=${3:-}; cls=${4:-}; stage=${5:-}
+    [[ -n $id ]] || exit 0
+    case $id in
+      *:err) print -r -- "$key"; read -rsk1 '?press any key'; exit ;;
+      gh:*) exec agent-peek $key 60 --follow ;;
+      local:*)
+        while true; do
+          clear
+          COLUMNS=$(tput cols) $self --preview $id "$key" $cls "$stage" | tail -n $(( $(tput lines) - 1 ))
+          sleep 5
+        done ;;
+      sky:*) [[ -r $key ]] && exec less -R +F $key; print "no log yet: $key"; read -rsk1 '?press any key'; exit ;;
+      *)
+        if [[ -n $key ]]; then exec agent-peek $key 60 --follow; fi
+        f=$C/runs/$id.log
+        [[ -s $f ]] || gh run view $id -R $REPO --log > $f 2>&1
+        bat --paging=always --style=plain --language=log $f
+        exit ;;
+    esac ;;
+  --open)   # <id>
+    case ${2:-} in ''|*:err|local:*|sky:*) exit 0 ;; esac
+    gh run view ${2#gh:} -R $REPO --web
+    exit ;;
+  -*) print -u2 "unknown option $1"; exit 2 ;;
+esac
+
+# fresh start: agents view, nothing finished, all sources, noise hidden
+setst view agents; setst fin 0; setst noise hide; setst src all
+port=$(( 20000 + RANDOM % 20000 ))
+feeder $port >/dev/null 2>&1 &
+bg=$!
+
+$self --cat | fzf --tmux 95% --listen $port --ansi --delimiter='\t' --with-nth=3,4 --no-sort \
+  --prompt "$(view=agents fin=0 src=all prompt)" \
+  --header "$($self --bar)" \
+  --footer 'enter: follow · ctrl-o: GitHub · ctrl-s: source GH/LOCAL/SKY · ctrl-t: agents/actions · ctrl-a: +finished · ctrl-n: +noise · ctrl-r: refresh' \
+  --preview "$self --preview {1} {2} {5} {6}" --preview-window 'right,62%,wrap,follow' \
+  --bind "focus:transform-preview-label($self --label {5} {6} {4})" \
+  --bind "enter:execute($self --enter {1} {2} {5} {6})" \
+  --bind "ctrl-o:execute-silent($self --open {1})" \
+  --bind "ctrl-a:transform($self --act ctrl-a)" \
+  --bind "ctrl-s:transform($self --act ctrl-s)" \
+  --bind "ctrl-n:transform($self --act ctrl-n)" \
+  --bind "ctrl-t:transform($self --act ctrl-t)" \
+  --bind "ctrl-r:reload-sync($self --refresh; $self --cat)+transform-header($self --bar)+transform-preview-label($self --label {5} {6} {4})"
+touch $C/done.$port; kill $bg 2>/dev/null; rm -f $C/done.$port

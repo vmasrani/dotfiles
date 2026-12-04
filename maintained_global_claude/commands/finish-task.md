@@ -27,11 +27,12 @@ description: Leave a durable GitHub handoff or completion record for the current
 4. Do not delete worktrees or branches with uncommitted work. Cleanup is local
    and only after the branch is safely merged.
 
-Concurrent-lane cleanup is mandatory immediately after `pre-dev` (or `pre-dev2`, `pre-dev3`, …) → `dev` merges — see the Concurrent lane in `.agent-workflow/AGENT_WORKFLOW.md` (substitute the numbered name below):
+Train cleanup is mandatory immediately after a `train-*` → `dev` PR merges (the Default lane in `.agent-workflow/AGENT_WORKFLOW.md`): delete the train branch and every member PR's branch, local and remote, and remove their worktrees. An unmerged branch is never deleted; it is reported. The same commands finish an old `pre-dev*` wave (substitute its name for the train branch):
 ```
-git push origin --delete pre-dev; git branch -D pre-dev
-for b in <merged-worker-branch-1> <merged-worker-branch-2> ...; do git push origin --delete "$b"; git branch -D "$b"; done
-git worktree remove <pre-dev-worktree>; git worktree remove <worker-worktree-1>; git worktree remove <worker-worktree-2> ...
+git push origin --delete <train-branch>; git branch -D <train-branch>
+for b in <member-pr-branch-1> <member-pr-branch-2> ...; do git push origin --delete "$b"; git branch -D "$b"; done
+git worktree remove <train-worktree>; git worktree remove <member-worktree-1>; git worktree remove <member-worktree-2> ...
 git worktree prune
-git worktree list; git branch -a   # verify nothing from the wave lingers
+git worktree list; git branch -a   # verify nothing from the train lingers
 ```
+Then, once per train: `just install` and `just check-install`, and close each member issue explicitly.

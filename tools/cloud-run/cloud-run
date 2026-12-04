@@ -1,0 +1,73 @@
+#!/usr/bin/env zsh
+# cloud-run: run jobs/<job>.sh on a fresh spot box via SkyPilot. See README.md.
+emulate -L zsh; setopt nounset
+D=${0:A:h}; CFG=$HOME/.config/cloud-run; STATE=${XDG_STATE_HOME:-$HOME/.local/state}/cloud-run
+redact() { sed -E 's/[0-9]{12}/<acct>/g' }
+die() { print -u2 "cloud-run: $*"; exit 2 }
+usage() { cat <<'U'
+cloud-run [--profile P] [--jobs-dir DIR] <job> [--cpus N] [--env K=V ...] [--workdir DIR] [--keep]
+cloud-run ls                          our cr-* clusters
+cloud-run down <name|--all-ours>      tear down cr-* clusters only
+cloud-run fetch <RUN_ID> <dir>        download a run's S3 outputs
+cloud-run jobs                        list jobs with their description
+Settings: ~/.config/cloud-run/<profile>.env (default profile: default). Extra jobs: --jobs-dir or $CLOUD_RUN_JOBS.
+U
+}
+profile=default; jdir=${CLOUD_RUN_JOBS:-}
+while (( $# )); do case $1 in
+  --profile) profile=${2:?--profile needs NAME}; shift 2 ;;
+  --jobs-dir) jdir=${2:?--jobs-dir needs DIR}; shift 2 ;;
+  *) break ;; esac; done
+case ${1:-} in ""|-h|--help) usage; exit 0 ;; esac
+envf=$CFG/$profile.env
+[[ -f $envf ]] || die "missing settings file $envf"
+set -a; source $envf; set +a
+for k in CR_BUCKET CR_IMAGE_ID CR_ROLE CR_REGION CR_INSTANCE_TYPES CR_CPUS; do [[ -n ${(P)k:-} ]] || die "missing key $k in $envf"; done
+[[ -z $jdir || -d $jdir ]] || die "jobs dir not found: $jdir"
+dirs=($D/jobs); [[ -n $jdir ]] && dirs=($jdir $D/jobs)
+ours() { sky status 2>/dev/null | awk '$1 ~ /^cr-/ {print $1}' }
+case $1 in
+  ls) sky status 2>&1 | rg '^(NAME|cr-)'; exit 0 ;;
+  jobs) for d in $dirs; do for f in $d/[a-z]*.sh(N); do printf '%-18s %s\n' ${f:t:r} "$(sed -n '1s/^# *//p' $f)"; done; done; exit 0 ;;
+  down)
+    [[ ${2:-} == --all-ours ]] && c=(${(f)"$(ours)"}) || c=(${2:-})
+    [[ -n ${c[*]} ]] || die "nothing to take down"
+    for n in $c; do [[ $n == cr-* ]] || die "refusing non-cr- cluster: $n"; sky down -y $n; done; exit 0 ;;
+  fetch) [[ -n ${2:-} && -n ${3:-} ]] || die "usage: fetch <RUN_ID> <dir>"
+    aws s3 cp --recursive s3://$CR_BUCKET/cloud-run/$2/ $3 --region $CR_REGION --only-show-errors && print "fetched to $3"; exit $? ;;
+esac
+job=$1; shift; cpus=; keep=0; wd=(); envs=()
+src=; for d in $dirs; do [[ -f $d/$job.sh ]] && { src=$d; break }; done
+[[ -n $src && $job != _* ]] || die "no such job '$job' (try: cloud-run jobs)"
+while (( $# )); do case $1 in
+  --cpus) cpus=${2:?}; shift 2 ;;
+  --env) [[ ${2:-} == *=* ]] || die "--env needs K=V"; envs+=(--env $2); shift 2 ;;
+  --workdir) [[ -d ${2:-} ]] || die "workdir not a directory: ${2:-}"; wd=(--workdir $2); shift 2 ;;
+  --keep) keep=1; shift ;;
+  *) die "unknown option $1" ;; esac; done
+ts=$(date +%m%d-%H%M%S); RUN_ID=$job-$(date +%Y%m%dT%H%M%S); name=cr-${job:0:20}-$ts
+G=$CFG/gen/$RUN_ID; mkdir -p $G/jobs $STATE/runs; log=$STATE/runs/$ts-$job.log
+for ((i=${#dirs};i>=1;i--)); do cp $dirs[i]/*.sh $G/jobs/ 2>/dev/null; done
+if [[ -n $cpus ]]; then res="  cpus: $cpus+"; else
+  res="  any_of:"; for t in ${(s:,:)CR_INSTANCE_TYPES}; do res+=$'\n'"    - {instance_type: $t}"; done; fi
+sed -e "s|@@CR_REGION@@|$CR_REGION|" -e "s|@@CR_IMAGE_ID@@|$CR_IMAGE_ID|" -e "s|@@JOBS_STAGE@@|$G/jobs|" \
+  -e "/@@RESOURCES@@/{r /dev/stdin
+d
+}" $D/job.yaml <<<$res > $G/job.yaml
+cat > $G/sky.yaml <<C
+allowed_clouds: [aws]
+aws:
+  remote_identity: $CR_ROLE
+  disk_encrypted: true
+C
+prefix=s3://$CR_BUCKET/cloud-run/$RUN_ID/
+down=(--down -i 30); (( keep )) && down=(-i 60)
+print "cluster=$name run=$RUN_ID log=$log" | tee $log
+cleanup() { (( keep )) || sky down -y $name >/dev/null 2>&1; rm -rf $G }
+trap cleanup EXIT INT TERM
+sky launch -y -c $name --config $G/sky.yaml $down $wd $envs --env JOB=$job --env RUN_ID=$RUN_ID \
+  --env S3_PREFIX=$prefix --env CR_REGION=$CR_REGION $G/job.yaml 2>&1 | redact | tee -a $log
+rc=${pipestatus[1]}
+print "exit=$rc  outputs: $prefix  (cloud-run fetch $RUN_ID <dir>)" | redact | tee -a $log
+(( keep )) && print "kept: cloud-run down $name" | tee -a $log
+exit $rc
