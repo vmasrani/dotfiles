@@ -503,6 +503,12 @@ install_dotfiles() {
 		"$dotfiles/preview/pkl-preview.py:$bin/pkl-preview"
 		"$dotfiles/preview/onnx-preview.py:$bin/onnx-preview"
 
+		# Agent monitoring (repo + clone come from ~/.config/agents/env, never from these public files)
+		"$dotfiles/agents/agents:$bin/agents"
+		"$dotfiles/agents/agent-peek:$bin/agent-peek"
+		"$dotfiles/agents/agent-render:$bin/agent-render"
+		"$dotfiles/agents/agent-health:$bin/agent-health"
+
 		# iTerm2 SSH theme switcher
 		"$dotfiles/iterm2/ssh-themes/switch-ssh-theme:$bin/switch-ssh-theme"
 
