@@ -507,6 +507,8 @@ install_dotfiles() {
 		"$dotfiles/agents/agents:$bin/agents"
 		"$dotfiles/agents/agent-peek:$bin/agent-peek"
 		"$dotfiles/agents/agent-render:$bin/agent-render"
+		"$dotfiles/agents/agent-sources:$bin/agent-sources"
+		"$dotfiles/agents/actions-render:$bin/actions-render"
 		"$dotfiles/agents/agent-health:$bin/agent-health"
 
 		# iTerm2 SSH theme switcher
