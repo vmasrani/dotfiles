@@ -105,6 +105,16 @@ ssh() {
     command ssh "$@"
     echo -ne "\033]1337;SetProfile=Default\007"
 }
+
+# Roaming connection that survives sleep and network changes (replaces mosh:
+# mosh re-draws the screen itself, so it drops tmux images and garbles redraws).
+# ett <host> attaches to the latest tmux session there, or starts one.
+ett() {
+    [[ -n "$1" ]] || { echo "usage: ett <host>" >&2; return 2; }
+    echo -ne "\033]1337;SetProfile=SSH-Server\007"
+    et "$1" -c "tmux attach || tmux new"
+    echo -ne "\033]1337;SetProfile=Default\007"
+}
 alias ga="lazygit"
 alias bfs='bfs -L'
 alias chals='alias | grep' #check aliases

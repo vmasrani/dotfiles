@@ -1091,8 +1091,10 @@ install_xsel() {
 	apt_install xsel
 }
 
-# Image support (sixel) in tmux needs 3.9+, which is ahead of every packaged
-# release, so tmux is built from the latest source with --enable-sixel.
+# Image support (sixel, kitty graphics) in tmux needs 3.9+, which is ahead of
+# every packaged release, so tmux is built from the latest source with
+# --enable-images. It must also link libpng: without it tmux rejects PNG images
+# (Homebrew's --HEAD formula leaves libpng out, so it is not used).
 TMUX_MIN_VERSION="3.9"
 
 # "tmux 3.7c" -> 3.7, "tmux next-3.9" -> 3.9; empty when tmux is absent.
@@ -1101,21 +1103,32 @@ tmux_version() {
 	tmux -V | sed -E 's/^tmux (next-)?([0-9]+\.[0-9]+).*/\2/'
 }
 
+# True when the tmux on PATH links libpng.
+tmux_has_libpng() {
+	local bin
+	bin="$(command -v tmux)" || return 1
+	if [[ "$OS_TYPE" == "mac" ]]; then
+		otool -L "$bin" | grep -q libpng
+	else
+		ldd "$bin" | grep -q libpng
+	fi
+}
+
 tmux_is_current() {
 	local have
 	have="$(tmux_version)"
-	[[ -n "$have" ]] && [[ "$(printf '%s\n%s\n' "$TMUX_MIN_VERSION" "$have" | sort -V | head -n1)" == "$TMUX_MIN_VERSION" ]]
+	[[ -n "$have" ]] && [[ "$(printf '%s\n%s\n' "$TMUX_MIN_VERSION" "$have" | sort -V | head -n1)" == "$TMUX_MIN_VERSION" ]] && tmux_has_libpng
 }
 
 build_tmux_from_source_linux() {
-	apt_install build-essential autoconf automake pkg-config bison libevent-dev libncurses-dev libutf8proc-dev git
+	apt_install build-essential autoconf automake pkg-config bison libevent-dev libncurses-dev libutf8proc-dev libpng-dev zlib1g-dev git
 	local src
 	src="$(mktemp -d)"
 	git clone --depth 1 https://github.com/tmux/tmux.git "$src/tmux"
 	(
 		cd "$src/tmux" &&
 			sh autogen.sh &&
-			./configure --prefix=/usr/local --enable-sixel --enable-utf8proc &&
+			./configure --prefix=/usr/local --enable-images --enable-utf8proc &&
 			make -j"$(nproc)" &&
 			sudo make install
 	)
@@ -1127,12 +1140,29 @@ build_tmux_from_source_linux() {
 	hash -r
 }
 
-install_tmux_head_mac() {
-	# A stable bottle cannot be upgraded to HEAD in place; replace it.
+# Builds into ~/.local (ahead of /opt/homebrew/bin on PATH). Build deps are
+# installed explicitly so Homebrew never autoremoves them as orphans.
+build_tmux_from_source_mac() {
+	local deps=(libevent ncurses utf8proc libpng jemalloc pkgconf autoconf automake m4)
+	brew install "${deps[@]}"
+	# A brew tmux would be a second, image-less copy; --ignore-dependencies
+	# alone still autoremoves its deps, so they were pinned as installed above.
 	if brew list --versions tmux >/dev/null 2>&1; then
 		brew uninstall --ignore-dependencies tmux
 	fi
-	brew install --HEAD tmux # the formula builds with --enable-sixel
+	local src pc
+	src="$(mktemp -d)"
+	# shellcheck disable=SC2046 # one prefix per word
+	pc="$(printf '%s/lib/pkgconfig:' $(brew --prefix libpng ncurses libevent utf8proc))"
+	git clone --depth 1 https://github.com/tmux/tmux.git "$src/tmux"
+	(
+		cd "$src/tmux" &&
+			sh autogen.sh &&
+			PKG_CONFIG_PATH="$pc" ./configure --prefix="$HOME/.local" --enable-images --enable-utf8proc &&
+			make -j"$(sysctl -n hw.ncpu)" &&
+			make install
+	)
+	rm -rf "$src"
 	hash -r
 }
 
@@ -1146,13 +1176,27 @@ install_tmux() {
 	if [[ "$OS_TYPE" == "linux" ]]; then
 		build_tmux_from_source_linux
 	elif [[ "$OS_TYPE" == "mac" ]]; then
-		install_tmux_head_mac
+		build_tmux_from_source_mac
 	fi
 	if ! tmux_is_current; then
 		gum_error "install_tmux: expected tmux >= $TMUX_MIN_VERSION after install, got '$(tmux -V 2>&1)' at '$(command -v tmux)'"
 		return 1
 	fi
 	gum_success "tmux $(tmux_version) installed. Run 'tmux kill-server' in every tmux layer so the new version takes over."
+}
+
+# Eternal Terminal: client (et) and server (etserver, port 2022). The server
+# runs as root so it can log in as any user, hence the sudo service start.
+install_et() {
+	if [[ "$OS_TYPE" == "mac" ]]; then
+		brew install et
+		sudo brew services start et
+	else
+		sudo add-apt-repository -y ppa:jgmath2000/et
+		sudo apt-get update
+		apt_install et
+		sudo systemctl enable --now et
+	fi
 }
 
 install_rg() {
