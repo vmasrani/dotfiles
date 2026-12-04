@@ -1,0 +1,209 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["typer>=0.12"]
+# ///
+"""Rows for the `agents` browser from the two local sources.
+
+  agent-sources local   Claude Code sessions on this machine (top-level and subagents) changed recently
+  agent-sources sky     SkyPilot test boxes (clusters named t-<name>-<sha8>), from local state only
+
+Each row is TSV:  sortkey  hide  id  key  status  label  class  stage
+  sortkey  running rows are 1e10 + epoch, the rest plain epoch (sorted descending by the caller)
+  hide     1 = only shown with "show finished"
+  id       local:<path> | sky:<name>   (the browser's dispatch key)
+  key      local: the plain title (preview header) | sky: the log path
+  status   one coloured glyph: ● running  ✓ finished/passed  ✗ failed  ○ idle/stopped
+  class    run | idle | building | testing | passed | failed | init | stopped   (drives the header counts and badge)
+  stage    short plain text shown dim after the title and in the preview badge
+Fails loudly (nonzero exit, message on stderr): the caller turns that into a visible error row.
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import typer
+
+RUNNING_BONUS = 10_000_000_000
+RUNNING_SECS = 120
+HEAD_BYTES = 1_000_000
+TAIL_BYTES = 8_000_000
+SKIP_PROMPTS = ("<system-reminder>", "<task-notification>", "<command-", "<local-command", "Caveat:",
+                "[Request interrupted")
+MARK = {"local": "\x1b[32mLOCAL\x1b[0m", "sky": "\x1b[33mSKY  \x1b[0m"}
+app = typer.Typer(add_completion=False)
+
+
+def clean(s: str, k: int) -> str:
+    s = re.sub(r"\s+", " ", re.sub(r"\x1b\[[0-9;]*m", "", s)).strip()
+    return s if len(s) <= k else s[: k - 1] + "…"
+
+
+def age(secs: float) -> str:
+    s = int(max(secs, 0))
+    return f"{s}s" if s < 90 else f"{s // 60}m" if s < 5400 else f"{s // 3600}h"
+
+
+def row(sortkey: int, hide: int, id_: str, key: str, status: str, label: str, cls: str, stage: str) -> str:
+    cells = [str(sortkey), str(hide), id_, key, status, label, cls, stage]
+    return "\t".join(c.replace("\t", " ") for c in cells)
+
+
+# ---------------------------------------------------------------- local sessions
+def head_entries(p: Path) -> list[dict]:
+    with p.open("rb") as f:
+        chunk = f.read(HEAD_BYTES)
+    lines = chunk.decode("utf-8", "replace").split("\n")[:-1]  # last piece may be cut
+    return [json.loads(l, strict=False) for l in lines if l.startswith("{")]
+
+
+def tail_text(p: Path, n: int = TAIL_BYTES) -> bytes:
+    with p.open("rb") as f:
+        f.seek(max(0, p.stat().st_size - n))
+        return f.read()
+
+
+def last_field(blob: bytes, field: str) -> str:
+    ms = re.findall(rb'"' + field.encode() + rb'":"((?:[^"\\]|\\.)*)"', blob)
+    return json.loads(b'"' + ms[-1] + b'"') if ms else ""
+
+
+def prompt_text(e: dict) -> str:
+    if e.get("type") != "user" or e.get("isMeta"):
+        return ""
+    c = (e.get("message") or {}).get("content")
+    parts = [c] if isinstance(c, str) else [b.get("text", "") for b in (c or []) if isinstance(b, dict) and b.get("type") == "text"]
+    real = [p.strip() for p in parts if p.strip() and not p.lstrip().startswith(SKIP_PROMPTS)]
+    return real[0] if real else ""
+
+
+def first_prompt(entries: list[dict]) -> str:
+    return next((t for t in map(prompt_text, entries) if t), "")
+
+
+def session_title(p: Path, entries: list[dict]) -> str:
+    blob = tail_text(p)
+    custom = last_field(blob, "customTitle")
+    cj = p.with_suffix("") / "custom-title.json"
+    custom = custom or (json.loads(cj.read_text()).get("customTitle", "") if cj.exists() else "")
+    ai = last_field(blob, "aiTitle") or last_field(blob, "summary")
+    named = " · ".join(dict.fromkeys(x for x in (custom, ai) if x))
+    slug = next((e["slug"] for e in entries if e.get("slug")), "")
+    return clean(named or first_prompt(entries) or slug or p.stem, 90)
+
+
+def cwd_name(entries: list[dict]) -> str:
+    return next((Path(e["cwd"]).name for e in entries if e.get("cwd")), "")
+
+
+def transcripts(window: float, exclude: str) -> list[tuple[Path, Path | None]]:
+    """(file, parent session file or None) for every transcript modified inside the window."""
+    root = Path.home() / ".claude" / "projects"
+    cutoff = time.time() - window
+    fresh = lambda p: p.stat().st_mtime >= cutoff
+    tops = [p for p in root.glob("*/*.jsonl") if p.stem != exclude and fresh(p)]
+    subs = [(p, p.parent.parent.with_suffix(".jsonl")) for p in root.glob("*/*/subagents/*.jsonl") if fresh(p)]
+    tmpdirs = {Path(d) for d in ("/private/tmp", "/tmp", os.environ.get("TMPDIR", "/tmp"))}
+    outs = [p for d in tmpdirs if d.is_dir() for p in d.glob("claude-*/*/*/tasks/*.output") if fresh(p)]
+    # a task output is either a link to a subagent transcript (already listed) or a bash log (not JSON)
+    own = [(p, p.parents[1].with_suffix("") .name) for p in outs if not p.is_symlink() and p.open("rb").read(1) == b"{"]
+    seen = {p.resolve() for p, _ in subs} | {p.resolve() for p in tops}
+    linked = [(p.resolve(), root.glob(f"*/{sid}.jsonl")) for p, sid in
+              ((p, p.parents[1].name) for p in outs if p.is_symlink())]
+    extra_links = [(t, next(iter(par), None)) for t, par in linked if t.exists() and t not in seen]
+    extra_own = [(p, next(root.glob(f"*/{sid}.jsonl"), None)) for p, sid in own if p.resolve() not in seen]
+    return [(p, None) for p in tops] + subs + extra_links + extra_own
+
+
+def local_row(p: Path, parent: Path | None, now: float, titles: dict[Path, str]) -> tuple[int, str]:
+    entries = head_entries(p)
+    mt = p.stat().st_mtime
+    running = now - mt < RUNNING_SECS
+    status = "\x1b[33m●\x1b[0m" if running else "\x1b[90m○\x1b[0m"
+    stage = "running" if running else f"idle {age(now - mt)}"
+    proj = cwd_name(entries)
+    if parent is None:
+        title = session_title(p, entries)
+        label = f"\x1b[1m{title}\x1b[0m"
+    else:
+        if parent not in titles:
+            titles[parent] = session_title(parent, head_entries(parent)) if parent.exists() else "?"
+        meta = p.with_suffix(".meta.json")
+        desc = json.loads(meta.read_text()).get("description", "") if meta.exists() else ""
+        what = clean(desc or first_prompt(entries) or p.stem, 80)
+        title = f"↳ {titles[parent]} › {what}"
+        label = f"\x1b[2m↳ {titles[parent][:28]} ›\x1b[0m \x1b[1m{what}\x1b[0m"
+    tag = f"  \x1b[90m{stage}{' · ' + proj if proj else ''}\x1b[0m"
+    return int(mt), row(int(mt) + (RUNNING_BONUS if running else 0), 0, f"local:{p}", title, status,
+                        f"{MARK['local']} {label}{tag}", "run" if running else "idle", stage)
+
+
+@app.command()
+def local() -> None:
+    window = float(os.environ.get("AGENTS_LOCAL_WINDOW_MIN", "15")) * 60
+    now = time.time()
+    titles: dict[Path, str] = {}
+    rows = [local_row(p, par, now, titles) for p, par in transcripts(window, os.environ.get("CLAUDE_CODE_SESSION_ID", ""))]
+    print("\n".join(r for _, r in sorted(rows, reverse=True)))
+
+
+# ---------------------------------------------------------------- sky test boxes
+GLYPH = {"run": "\x1b[33m●\x1b[0m", "building": "\x1b[33m●\x1b[0m", "testing": "\x1b[33m●\x1b[0m",
+         "init": "\x1b[33m●\x1b[0m", "passed": "\x1b[32m✓\x1b[0m", "failed": "\x1b[31m✗\x1b[0m",
+         "stopped": "\x1b[90m○\x1b[0m"}
+ANSI = re.compile(r"(?:\x1b|\^\[)\[[0-9;?]*[ -/]*[@-~]")
+
+
+def sky_stage(log: Path, cluster: str) -> tuple[str, str]:
+    """(class, stage) from the log's last nextest / job-wall lines; the log is the only record of progress."""
+    if not log.exists():
+        return ("init", "starting") if cluster != "STOPPED" else ("stopped", "stopped, no log")
+    text = ANSI.sub("", tail_text(log, 400_000).decode("utf-8", "replace"))
+    wall = re.findall(r"job-wall=\d+s.*?exit=(\d+)", text)
+    summ = re.findall(r"(\d+) tests? run: (\d+) passed(?:[^,\n]*)(?:, (\d+) failed)?", text)
+    ran, ok, bad = (int(x or 0) for x in summ[-1]) if summ else (0, 0, 0)
+    if wall:
+        code = int(wall[-1])
+        if code == 0:
+            return "passed", f"passed {ok}/{ran}" if summ else "passed"
+        return "failed", f"failed {bad}" if bad else f"failed exit {code}"
+    if summ:
+        return ("failed", f"failed {bad}") if bad else ("passed", f"passed {ok}/{ran}")
+    if re.search(r"\b(PASS|FAIL|START) \[|Starting \d+ tests?", text):
+        return "testing", "testing"
+    if "Compiling" in text:
+        return "building", "building"
+    return ("stopped", "stopped") if cluster == "STOPPED" else ("run", "starting")
+
+
+@app.command()
+def sky() -> None:
+    logdir = os.environ.get("AGENTS_SKY_LOGDIR")
+    if not logdir:
+        sys.exit("AGENTS_SKY_LOGDIR is not set in ~/.config/agents/env")
+    if not shutil.which("sky"):
+        sys.exit("`sky` is not on PATH (SkyPilot not installed)")
+    r = subprocess.run(["sky", "status", "-o", "json"], capture_output=True, text=True, timeout=90)
+    if r.returncode:
+        sys.exit(f"`sky status` exited {r.returncode}: {clean(r.stderr or r.stdout, 200)}")
+    now = time.time()
+    for c in (c for c in json.loads(r.stdout) if re.fullmatch(r"t-.+-[0-9a-f]{8}", c["name"])):
+        run, sha = c["name"][2:-9], c["name"][-8:]
+        log = Path(os.path.expanduser(logdir)) / f"{c['name'][2:]}-sky.log"
+        up = c["status"] in ("UP", "INIT")
+        cls, stage = sky_stage(log, c["status"])
+        at = log.stat().st_mtime if log.exists() else c.get("launched_at") or now
+        label = (f"{MARK['sky']} \x1b[1m{run}\x1b[0m  \x1b[36m{sha}\x1b[0m"
+                 f"  \x1b[90m{stage} · {c['status']} {age(now - (c.get('launched_at') or now))}\x1b[0m")
+        running = cls in ("run", "building", "testing", "init")
+        print(row(int(at) + (RUNNING_BONUS if running and up else 0), 0 if up else 1, f"sky:{c['name']}", str(log),
+                  GLYPH[cls], label, cls, f"{stage} · {c['status']}"))
+
+
+if __name__ == "__main__":
+    app()
