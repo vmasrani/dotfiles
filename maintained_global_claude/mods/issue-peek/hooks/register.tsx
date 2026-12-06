@@ -91,8 +91,11 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    const got = await $.process.run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'])
+    // The project root, not the shell's current folder: a `cd` elsewhere must not lose the repo.
+    const root = await $.session.root()
+    const got = await $.process.run(['gh', 'repo', 'view', '--json', 'nameWithOwner', '--jq', '.nameWithOwner'], { cwd: root })
     repo = got.exitCode === 0 ? got.stdout.trim() || undefined : undefined
+    if (!repo) $.ui.toast(`issue-peek: no GitHub repo at ${root}; #numbers stay plain`)
     return started
   })
 
