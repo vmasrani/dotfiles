@@ -1,0 +1,63 @@
+{
+  "updateCheck": {
+    "at": 1796536413412
+  },
+  "star": {
+    "since": 1796536413543,
+    "asked": false
+  },
+  "custom": {
+    "palenight": {
+      "name": "palenight",
+      "label": "palenight",
+      "base": "tokyo-night",
+      "palette": {
+        "user": "#c792ea",
+        "fg": "#d0d0d0",
+        "muted": "#8f93a8",
+        "surface": "#323648",
+        "zebra": "#2d3143",
+        "border": "#676e95",
+        "ok": "#c3e88d",
+        "err": "#ff5370",
+        "warn": "#ffcb6b",
+        "read": "#82aaff",
+        "write": "#ffcb6b",
+        "run": "#89ddff",
+        "search": "#c3e88d",
+        "web": "#f78c6c",
+        "mcp": "#ff5370",
+        "other": "#8f93a8"
+      },
+      "spinner": [],
+      "done": []
+    }
+  },
+  "prefs": {
+    "skin": "palenight",
+    "icons": "unicode",
+    "prompt": "left",
+    "words": "skin",
+    "code": "skin",
+    "rail": true,
+    "tables": "on",
+    "shimmer": true,
+    "band": false,
+    "countdown": false,
+    "clipOutput": false,
+    "markdown": true,
+    "quiet": false,
+    "charts": true,
+    "math": true,
+    "commands": true,
+    "shell": true,
+    "highlight": true,
+    "hints": true,
+    "links": true,
+    "copy": true,
+    "fold": true,
+    "expand": false,
+    "compact": false,
+    "calm": null
+  }
+}

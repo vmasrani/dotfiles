@@ -1,0 +1,1 @@
+{ "name": "issue-peek", "version": "0.2.0", "description": "Click a #number in Claude's replies to see that GitHub issue or PR: a tmux popup rendered by glow in the terminal, a pane in the app", "types": "./types/index.d.ts" }

@@ -151,7 +151,11 @@
     "typesafe@typesafe-ai": true,
     "skins@hellosverre-mods": true,
     "savvy-flow@claude-kit": true,
-    "savvy-progress@claude-kit": true
+    "savvy-progress@claude-kit": true,
+    "issue-peek@local-mods": true,
+    "lot-map@lot-map": true,
+    "flightdeck@claude-flightdeck": true,
+    "clear-panes@local-mods": true
   },
   "extraKnownMarketplaces": {
     "cloudflare": {
@@ -176,6 +180,24 @@
       "source": {
         "source": "github",
         "repo": "johnnyvizz/claude-kit"
+      }
+    },
+    "local-mods": {
+      "source": {
+        "source": "directory",
+        "path": "/Users/vmasrani/.claude/mods"
+      }
+    },
+    "lot-map": {
+      "source": {
+        "source": "github",
+        "repo": "alexeyw/lot-map"
+      }
+    },
+    "claude-flightdeck": {
+      "source": {
+        "source": "github",
+        "repo": "scasella/claude-flightdeck"
       }
     }
   },
@@ -202,11 +224,22 @@
         "language": "auto",
         "autoOpen": "savvy"
       }
+    },
+    "flightdeck@claude-flightdeck": {
+      "options": {
+        "motion": "while-active",
+        "moments": true,
+        "matchDescriptions": false,
+        "layout": "auto",
+        "palette": "theme",
+        "openOnStart": true,
+        "statusLine": true
+      }
     }
   },
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
-  "theme": "dark",
+  "theme": "dark-ansi",
   "preferredNotifChannel": "iterm2",
   "teammateMode": "tmux",
   "remoteControlAtStartup": true,
