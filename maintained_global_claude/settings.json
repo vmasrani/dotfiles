@@ -148,7 +148,10 @@
     "skill-creator@claude-plugins-official": true,
     "telegram@claude-plugins-official": false,
     "cloudflare@cloudflare": true,
-    "typesafe@typesafe-ai": true
+    "typesafe@typesafe-ai": true,
+    "skins@hellosverre-mods": true,
+    "savvy-flow@claude-kit": true,
+    "savvy-progress@claude-kit": true
   },
   "extraKnownMarketplaces": {
     "cloudflare": {
@@ -162,6 +165,18 @@
         "source": "github",
         "repo": "typesafe-ai/skills"
       }
+    },
+    "hellosverre-mods": {
+      "source": {
+        "source": "github",
+        "repo": "hellosverre/claude-skins"
+      }
+    },
+    "claude-kit": {
+      "source": {
+        "source": "github",
+        "repo": "johnnyvizz/claude-kit"
+      }
     }
   },
   "sandbox": {
@@ -173,8 +188,22 @@
     }
   },
   "effortLevel": "high",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium",
+      "autoCompactWindow": "auto"
+    }
+  },
   "autoCompactWindow": 1000000,
   "showClearContextOnPlanAccept": true,
+  "pluginConfigs": {
+    "savvy-progress@claude-kit": {
+      "options": {
+        "language": "auto",
+        "autoOpen": "savvy"
+      }
+    }
+  },
   "skipDangerousModePermissionPrompt": true,
   "skipWorkflowUsageWarning": true,
   "theme": "dark",
@@ -191,10 +220,5 @@
   },
   "feedbackSurveyState": {
     "lastShownTime": 1754286002006
-  },
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "effortLevel": "medium"
-    }
   }
 }
