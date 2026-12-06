@@ -112,8 +112,7 @@ ssh() {
 ett() {
     [[ -n "$1" ]] || { echo "usage: ett <host>" >&2; return 2; }
     echo -ne "\033]1337;SetProfile=SSH-Server\007"
-    et "$1" -c "tmux attach || tmux new"
-    echo -ne "\033]1337;SetProfile=Default\007"
+    et "$1" 
 }
 alias ga="lazygit"
 alias bfs='bfs -L'
