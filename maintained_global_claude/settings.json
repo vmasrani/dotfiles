@@ -249,6 +249,10 @@
     "environment": [
       "$defaults",
       "The user's development directory is /Volumes/volume/dev on an always-connected external volume, symlinked as ~/dev (so the same project appears as both /Users/vmasrani/dev/... and /Volumes/volume/dev/...). Treat everything under /Volumes/volume as the user's own project files -- equivalent to paths under the home directory, not untrusted, removable, or system locations."
+    ],
+    "allow": [
+      "$defaults",
+      "Implementing agents may run `git push --no-verify` (with -u, --force-with-lease on their own branch after a rebase) to push their OWN issue, fix or chore branch from a git worktree, never dev or main. The owner approved this on 2026-12-06: the repo pre-push hook compiles and lints locally, and agents run that same check on cloud test boxes before a PR is marked ready."
     ]
   },
   "feedbackSurveyState": {
