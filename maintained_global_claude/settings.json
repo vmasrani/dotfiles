@@ -173,6 +173,14 @@
     }
   },
   "effortLevel": "high",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "medium"
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": "auto"
+    }
+  },
   "autoCompactWindow": 1000000,
   "showClearContextOnPlanAccept": true,
   "skipDangerousModePermissionPrompt": true,
@@ -191,10 +199,5 @@
   },
   "feedbackSurveyState": {
     "lastShownTime": 1754286002006
-  },
-  "modelSettings": {
-    "claude-opus-5-5": {
-      "effortLevel": "medium"
-    }
   }
 }
