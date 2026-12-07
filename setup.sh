@@ -57,6 +57,7 @@ install_if_missing gum install_gum # Terminal UI styling (Charm)
 install_meslo_font # MesloLGS Nerd Font Mono
 install_p10k_fonts # MesloLGS NF fonts for Powerlevel10k theme and iTerm2 profiles
 install_iterm2 # iTerm2 terminal emulator (macOS only)
+install_ghostty # Ghostty terminal emulator (macOS only)
 
 
 # install essentials

@@ -378,6 +378,7 @@ install_dotfiles() {
 	mkdir -p "$HOME/.config/helix"
 	mkdir -p "$HOME/.config/htop"
 	mkdir -p "$HOME/.config/gh-dash"
+	mkdir -p "$HOME/.config/ghostty"
 	mkdir -p "$HOME/.local/bin"
 	mkdir -p "$HOME/.claude"
 	mkdir -p "$HOME/.codex"
@@ -562,6 +563,9 @@ install_dotfiles() {
 
 		# gh-dash
 		"$dotfiles/gh-dash/config.yml:$home/.config/gh-dash/config.yml"
+
+		# ghostty
+		"$dotfiles/ghostty/config:$home/.config/ghostty/config"
 
 		# claude directories and files (symlink contents to ~/.claude)
 		# NOTE: plugins/ is NOT symlinked - it contains machine-specific paths
@@ -1451,6 +1455,20 @@ install_p10k_fonts() {
 		gum_success "MesloLGS NF (Powerlevel10k) fonts installed."
 	else
 		gum_dim "MesloLGS NF (Powerlevel10k) fonts are already installed."
+	fi
+}
+
+install_ghostty() {
+	if [[ "$OS_TYPE" == "mac" ]]; then
+		if [ ! -d "/Applications/Ghostty.app" ]; then
+			gum_info "Installing Ghostty..."
+			brew install --cask ghostty
+			gum_success "Ghostty installed successfully."
+		else
+			gum_dim "Ghostty is already installed."
+		fi
+	else
+		gum_warning "Ghostty install is only automated on macOS."
 	fi
 }
 
