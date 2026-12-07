@@ -13,6 +13,11 @@
       "name": "clear-panes",
       "source": "./clear-panes",
       "description": "Transparent background for every plugin pane"
+    },
+    {
+      "name": "agentrows",
+      "source": "./agentrows",
+      "description": "Hide the agent rows under the prompt; /agentrows show|hide toggles them"
     }
   ]
 }
