@@ -1459,7 +1459,9 @@ install_p10k_fonts() {
 }
 
 install_ghostty() {
-	if [[ "$OS_TYPE" == "mac" ]]; then
+	if [[ -n "$SSH_CONNECTION" ]]; then
+		gum_dim "Skipping Ghostty (running over SSH; only the local machine needs it)."
+	elif [[ "$OS_TYPE" == "mac" ]]; then
 		if [ ! -d "/Applications/Ghostty.app" ]; then
 			gum_info "Installing Ghostty..."
 			brew install --cask ghostty
