@@ -5,11 +5,6 @@
   },
   "plugins": [
     {
-      "name": "issue-peek",
-      "source": "./issue-peek",
-      "description": "Click a #number to see that GitHub issue or PR in a tmux popup"
-    },
-    {
       "name": "clear-panes",
       "source": "./clear-panes",
       "description": "Transparent background for every plugin pane"
