@@ -518,6 +518,7 @@ install_dotfiles() {
 
 		# editor dotfiles
 		"$dotfiles/tmux/.tmux.conf:$home/.tmux.conf"
+		"$dotfiles/ghostty/config:$home/.config/ghostty/config"
 		"$dotfiles/tmux/catppuccin-mocha-vibrant.sh:$home/.config/tmux/catppuccin-mocha-vibrant.sh"
 		"$dotfiles/tmux/catppuccin-macchiato-vibrant.sh:$home/.config/tmux/catppuccin-macchiato-vibrant.sh"
 		"$dotfiles/editors/.vimrc:$home/.vimrc"
