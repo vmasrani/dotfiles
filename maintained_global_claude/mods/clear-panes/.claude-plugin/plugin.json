@@ -1,0 +1,1 @@
+{ "name": "clear-panes", "version": "0.1.0", "description": "Every plugin pane paints no background of its own, so the terminal's background shows through" }

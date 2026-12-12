@@ -34,6 +34,10 @@ _fzf_compgen_dir() {
 
 #export FZF_COMPLETION_TRIGGER=''
 source $HOME/.zprezto/contrib/fzf-tab-completion/zsh/fzf-zsh-completion.sh
+# The plugin's `emulate -LR zsh` turns prompt_subst off, then redraws the prompt on exit
+# (zle reset-prompt), so p10k's raw ${_p9k_...} template gets printed. Keep prompt_subst on.
+functions[_fzf_completion]=${functions[_fzf_completion]/emulate -LR zsh +o ALIASES/emulate -LR zsh +o ALIASES -o PROMPT_SUBST}
+[[ $functions[_fzf_completion] == *'-o PROMPT_SUBST'* ]] || print -u2 "fzf-config: prompt_subst patch for fzf-tab-completion did not apply (plugin changed?)"
 bindkey '^I' fzf-completion
 
 # rfz to ctrl-X

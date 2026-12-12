@@ -27,7 +27,13 @@ description: Run fast checks and open the current issue-owned or batch branch as
 4. Open the PR as a draft with `gh pr create --draft --base dev --fill --body-file .github/pull_request_template.md`
    and mark it ready (`gh pr ready`) once your related tests and the
    compile-and-lint check are green; ready is what starts the full gate.
-   Replace template placeholders with the issue link, verification, and handoff.
+   The body OPENS with the owner's section, above everything else:
+   `**Summary**` (one plain-language paragraph: what the change does, what was
+   wrong before, what is different after, what it leaves alone; no file or
+   function names), then `**How it works**` (short scannable breakdown: how,
+   why answers stay correct, cost before/after with measured vs still-to-come
+   numbers, risks), then a `---` divider. Below the divider, replace template
+   placeholders with the issue link, verification, and handoff.
    For a batch PR the body must carry one `Closes #<n>` line per batched issue
    plus a per-issue checklist — what changed, which commit, how verified — so
    the reviewer reviews per issue, not one blob.

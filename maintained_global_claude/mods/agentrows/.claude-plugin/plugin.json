@@ -1,0 +1,1 @@
+{ "name": "agentrows", "version": "0.1.0", "description": "Hide the agent rows under the prompt; /agentrows show|hide toggles them" }
